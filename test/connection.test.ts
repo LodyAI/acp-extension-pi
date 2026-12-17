@@ -1,4 +1,11 @@
 import { QUESTION_PREFIX } from "../src/builtin-tools.js";
+import {
+  PERMISSION_ALLOW_OPTION_ID,
+  PERMISSION_MODE_CONFIG_ID,
+  PERMISSION_PREFIX,
+  PERMISSION_REJECT_OPTION_ID,
+  type PermissionMode,
+} from "../src/permission.js";
 import type { PiStream } from "../src/types.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -219,6 +226,7 @@ function peer() {
   });
   const updates: acp.SessionNotification[] = [];
   const usages: SessionUsageUpdate[] = [];
+  const configuredPermissions: PermissionMode[] = [];
   let client: PiRpcConnection | undefined;
   const host = {
     subagentEvents: false,
@@ -226,6 +234,9 @@ function peer() {
     configureWorkspace: async (
       _workspace: import("../src/workspace.js").Workspace,
     ) => {},
+    configurePermission: async (mode: PermissionMode) => {
+      configuredPermissions.push(mode);
+    },
     update: async (notification: acp.SessionNotification) => {
       updates.push(notification);
     },
@@ -234,6 +245,11 @@ function peer() {
     question: async (): Promise<acp.CreateElicitationResponse> => ({
       action: "accept",
       content: { answer: "chosen" },
+    }),
+    requestPermission: async (
+      _request: acp.RequestPermissionRequest,
+    ): Promise<acp.RequestPermissionResponse> => ({
+      outcome: { outcome: "cancelled" },
     }),
   };
   return {
@@ -269,6 +285,7 @@ function peer() {
     writable,
     updates,
     usages,
+    configuredPermissions,
     host,
     emit,
     finish,
@@ -2530,5 +2547,294 @@ describe("native Pi connection", () => {
       ),
     ).toBe(true);
     active.close();
+  });
+
+  it("advertises permission_mode with Ask default, applies startup selection, and switches live", async () => {
+    const p = peer();
+    const initial = await p.client.newSession({ cwd: "/work", mcpServers: [] });
+    const permissionOption = initial.configOptions?.find(
+      (option) => option.id === PERMISSION_MODE_CONFIG_ID,
+    );
+    expect(permissionOption).toMatchObject({
+      id: "permission_mode",
+      category: "_permission",
+      type: "select",
+      currentValue: "ask",
+      options: [
+        expect.objectContaining({ value: "ask", name: "Ask" }),
+        expect.objectContaining({ value: "full-access", name: "Full Access" }),
+      ],
+    });
+    expect(p.configuredPermissions).toEqual(["ask"]);
+
+    const switched = await p.client.setSessionConfigOption({
+      sessionId: initial.sessionId,
+      configId: PERMISSION_MODE_CONFIG_ID,
+      value: "full-access",
+    });
+    expect(
+      switched.configOptions.find(
+        (option) => option.id === PERMISSION_MODE_CONFIG_ID,
+      ),
+    ).toMatchObject({ currentValue: "full-access" });
+    expect(p.configuredPermissions).toEqual(["ask", "full-access"]);
+
+    await expect(
+      p.client.setSessionConfigOption({
+        sessionId: initial.sessionId,
+        configId: PERMISSION_MODE_CONFIG_ID,
+        value: "yolo",
+      }),
+    ).rejects.toThrow("Pi permission mode is unavailable: yolo");
+
+    const startedFullAccess = await p.client.newSession({
+      cwd: "/work",
+      mcpServers: [],
+      _meta: {
+        lody: {
+          sessionConfig: {
+            configOptionValues: { permission_mode: "full-access" },
+          },
+        },
+      },
+    });
+    expect(
+      startedFullAccess.configOptions?.find(
+        (option) => option.id === PERMISSION_MODE_CONFIG_ID,
+      ),
+    ).toMatchObject({ currentValue: "full-access" });
+
+    // Omitting permission_mode on resume resets back to Ask instead of leaking full-access.
+    const resumed = await p.client.resumeSession({
+      sessionId: nativeSession,
+      cwd: "/work",
+      mcpServers: [],
+    });
+    expect(
+      resumed.configOptions?.find(
+        (option) => option.id === PERMISSION_MODE_CONFIG_ID,
+      ),
+    ).toMatchObject({ currentValue: "ask" });
+
+    await expect(
+      p.client.newSession({
+        cwd: "/work",
+        mcpServers: [],
+        _meta: {
+          lody: {
+            sessionConfig: {
+              configOptionValues: { permission_mode: "invalid-mode" },
+            },
+          },
+        },
+      }),
+    ).rejects.toThrow("Pi permission mode is unavailable: invalid-mode");
+    p.close();
+  });
+
+  it("bridges permission confirmations to ACP requestPermission and fails closed on deny, cancel, error, or disconnect", async () => {
+    const p = peer();
+    await start(p);
+    const seen: acp.RequestPermissionRequest[] = [];
+    let nextResponse: () => Promise<acp.RequestPermissionResponse> =
+      async () => ({
+        outcome: { outcome: "selected", optionId: PERMISSION_ALLOW_OPTION_ID },
+      });
+    p.host.requestPermission = async (request) => {
+      seen.push(request);
+      return nextResponse();
+    };
+    const done = p.client.prompt(prompt);
+    await p.promptReceived.promise;
+
+    const emitConfirm = (
+      id: string,
+      payload: Record<string, unknown>,
+      prefix = PERMISSION_PREFIX,
+    ) =>
+      p.emit({
+        type: "extension_ui_request",
+        id,
+        method: "confirm",
+        title: prefix + JSON.stringify(payload),
+        message: "Allow tool",
+      });
+
+    // 1. Allow once -> confirmed: true
+    emitConfirm("perm-allow", {
+      toolCallId: "call-write",
+      toolName: "write",
+      input: { path: "notes.txt", content: "hello" },
+    });
+    while (!p.replies.some((r) => r.id === "perm-allow")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.find((r) => r.id === "perm-allow")).toEqual({
+      type: "extension_ui_response",
+      id: "perm-allow",
+      confirmed: true,
+    });
+    expect(seen[0]).toMatchObject({
+      sessionId: nativeSession,
+      toolCall: {
+        toolCallId: "call-write",
+        kind: "edit",
+        locations: [{ path: resolve("/work", "notes.txt") }],
+      },
+      options: [
+        { optionId: PERMISSION_ALLOW_OPTION_ID, kind: "allow_once" },
+        { optionId: PERMISSION_REJECT_OPTION_ID, kind: "reject_once" },
+      ],
+    });
+
+    // 2. Reject once -> confirmed: false
+    nextResponse = async () => ({
+      outcome: { outcome: "selected", optionId: PERMISSION_REJECT_OPTION_ID },
+    });
+    emitConfirm("perm-deny", {
+      toolCallId: "call-bash",
+      toolName: "bash",
+      input: { command: "rm -rf /tmp/x" },
+    });
+    while (!p.replies.some((r) => r.id === "perm-deny")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.find((r) => r.id === "perm-deny")).toEqual({
+      type: "extension_ui_response",
+      id: "perm-deny",
+      confirmed: false,
+    });
+    expect(seen[1]?.toolCall).toMatchObject({
+      toolCallId: "call-bash",
+      kind: "execute",
+      title: "rm -rf /tmp/x",
+    });
+
+    // 3. Cancelled outcome -> confirmed: false
+    nextResponse = async () => ({ outcome: { outcome: "cancelled" } });
+    emitConfirm("perm-cancelled", {
+      toolCallId: "call-mcp",
+      toolName: "mcp_srv_write",
+      input: { key: "v" },
+    });
+    while (!p.replies.some((r) => r.id === "perm-cancelled")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.find((r) => r.id === "perm-cancelled")).toEqual({
+      type: "extension_ui_response",
+      id: "perm-cancelled",
+      confirmed: false,
+    });
+
+    // 4. Transport/host failure -> cancelled: true
+    nextResponse = async () => {
+      throw new Error("disconnected");
+    };
+    emitConfirm("perm-error", {
+      toolCallId: "call-ext",
+      toolName: "custom_tool",
+      input: {},
+    });
+    while (!p.replies.some((r) => r.id === "perm-error")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.find((r) => r.id === "perm-error")).toEqual({
+      type: "extension_ui_response",
+      id: "perm-error",
+      cancelled: true,
+    });
+
+    // 5. Non-permission confirm -> cancelled without calling requestPermission
+    const countBefore = seen.length;
+    p.emit({
+      type: "extension_ui_request",
+      id: "other-confirm",
+      method: "confirm",
+      title: "Arbitrary plugin dialog",
+      message: "Continue?",
+    });
+    while (!p.replies.some((r) => r.id === "other-confirm")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.find((r) => r.id === "other-confirm")).toEqual({
+      type: "extension_ui_response",
+      id: "other-confirm",
+      cancelled: true,
+    });
+    expect(seen).toHaveLength(countBefore);
+
+    // 6. Subagent permission namespaces toolCallId and includes subagentRunId only when subagentEvents is enabled
+    p.host.subagentEvents = true;
+    nextResponse = async () => ({
+      outcome: { outcome: "selected", optionId: PERMISSION_ALLOW_OPTION_ID },
+    });
+    emitConfirm("perm-sub", {
+      toolCallId: "call-1",
+      toolName: "write",
+      input: { path: "child.txt" },
+      subagentTaskId: "task-9",
+      subagentDescription: "Write report",
+    });
+    while (!p.replies.some((r) => r.id === "perm-sub")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(seen.at(-1)).toMatchObject({
+      toolCall: {
+        toolCallId: "subagent:task-9:call-1",
+      },
+      _meta: {
+        lody: { subagentRunId: "task-9" },
+        permission: { description: "Subagent (Write report)" },
+      },
+    });
+
+    p.finish();
+    await done;
+    p.close();
+  });
+
+  it("cancels a pending permission request on session cancel and ignores a late allow", async () => {
+    const p = peer();
+    await start(p);
+    let command!: Record<string, unknown>;
+    p.setAbort((request) => {
+      command = request;
+    });
+    const gate = deferred<acp.RequestPermissionResponse>();
+    p.host.requestPermission = () => gate.promise;
+    const done = p.client.prompt(prompt);
+    await p.promptReceived.promise;
+    p.emit({
+      type: "extension_ui_request",
+      id: "held-perm",
+      method: "confirm",
+      title:
+        PERMISSION_PREFIX +
+        JSON.stringify({
+          toolCallId: "call-edit",
+          toolName: "edit",
+          input: { path: "a.ts" },
+        }),
+      message: "Allow edit",
+    });
+    const cancelled = p.client.cancel({ sessionId: nativeSession });
+    while (!p.replies.some((r) => r.id === "held-perm")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.filter((r) => r.id === "held-perm")).toEqual([
+      { type: "extension_ui_response", id: "held-perm", cancelled: true },
+    ]);
+    gate.resolve({
+      outcome: { outcome: "selected", optionId: PERMISSION_ALLOW_OPTION_ID },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    p.finish();
+    p.reply(command);
+    await expect(done).resolves.toEqual({ stopReason: "cancelled" });
+    await cancelled;
+    expect(p.replies.filter((r) => r.id === "held-perm")).toEqual([
+      { type: "extension_ui_response", id: "held-perm", cancelled: true },
+    ]);
+    p.close();
   });
 });

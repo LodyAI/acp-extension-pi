@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerPermissionGuard } from "./permission.js";
 import { readWorkspace, workspaceContext } from "./workspace.js";
 
 /** Context only: no parent tools, MCP clients, questions or subagent execution. */
@@ -11,4 +12,5 @@ export default function childContext(pi: ExtensionAPI): void {
       workspaceContext(workspace),
     ].join("\n\n"),
   }));
+  registerPermissionGuard(pi, "child");
 }

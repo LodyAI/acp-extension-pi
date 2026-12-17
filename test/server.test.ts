@@ -26,6 +26,9 @@ vi.mock("@agentclientprotocol/sdk", async (original) => {
         mocks.agent = factory({
           sessionUpdate: vi.fn(),
           extNotification: vi.fn(),
+          requestPermission: vi.fn(async () => ({
+            outcome: { outcome: "cancelled" },
+          })),
         });
       }
     },
@@ -483,5 +486,21 @@ describe("native session runtime ownership", () => {
       writer.releaseLock();
       process.exitCode = previousExitCode;
     }
+  });
+
+  it("initializes and updates the per-runtime permission config file and removes it on close", async () => {
+    const agent = start();
+    await agent.newSession({ cwd: "/main", mcpServers: [] });
+    const permissionPath =
+      mocks.launches[0].options.env.LODY_PI_PERMISSION_CONFIG;
+    expect(JSON.parse(readFileSync(permissionPath, "utf8"))).toEqual({
+      mode: "ask",
+    });
+    await mocks.runtimes[0].host.configurePermission("full-access");
+    expect(JSON.parse(readFileSync(permissionPath, "utf8"))).toEqual({
+      mode: "full-access",
+    });
+    await running.pop()!.close();
+    expect(existsSync(permissionPath)).toBe(false);
   });
 });

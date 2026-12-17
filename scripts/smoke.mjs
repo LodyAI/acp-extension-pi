@@ -119,6 +119,20 @@ const server = createServer(async (request, response) => {
       tool = JSON.parse(content.slice("WORKSPACE_TOOL:".length));
     if (content.startsWith("WORKSPACE_CHILD:"))
       tool = ["read", { path: content.slice("WORKSPACE_CHILD:".length) }];
+    if (content.startsWith("PERM_CHILD_WRITE:")) {
+      const target = content.slice("PERM_CHILD_WRITE:".length);
+      tool = ["write", { path: target, content: "CHILD_WRITTEN" }];
+    }
+    if (content.startsWith("PERM_SUB_WRITE:")) {
+      const target = content.slice("PERM_SUB_WRITE:".length);
+      tool = [
+        "subagent",
+        {
+          task: `PERM_CHILD_WRITE:${target}`,
+          description: "Write from subagent",
+        },
+      ];
+    }
     if (content === "WRITE_EFFECT")
       tool = ["write", { path: "effect.txt", content: "before\n" }];
     if (content === "READ_EFFECT") tool = ["read", { path: "effect.txt" }];
@@ -379,6 +393,14 @@ const answerQuestions = async (request) => {
   return { action: "accept", content: { q0: "Small", q1: "No extra scope" } };
 };
 let answer = answerQuestions;
+let permissionHandler = async () => ({ outcome: { outcome: "cancelled" } });
+const fullAccessMeta = {
+  lody: {
+    sessionConfig: {
+      configOptionValues: { permission_mode: "full-access" },
+    },
+  },
+};
 const execFileAsync = promisify(execFile);
 const entry =
   process.argv[2] ??
@@ -427,7 +449,7 @@ async function start(
           availableCommands = update.availableCommands;
       },
       createElicitation: (request) => answer(request),
-      requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
+      requestPermission: (request) => permissionHandler(request),
       extNotification: async (method, params) => {
         if (isLodySubagentEvent(params)) runEvents.push(params);
         if (method === LODY_EXTENSION_METHODS.sessionUsageUpdate) {
@@ -458,8 +480,19 @@ async function start(
     },
   ];
   const result = sessionId
-    ? await client[open]({ sessionId, cwd: root, mcpServers, ...activation })
-    : await client.newSession({ cwd: root, mcpServers, ...activation });
+    ? await client[open]({
+        sessionId,
+        cwd: root,
+        mcpServers,
+        _meta: fullAccessMeta,
+        ...activation,
+      })
+    : await client.newSession({
+        cwd: root,
+        mcpServers,
+        _meta: fullAccessMeta,
+        ...activation,
+      });
   const id = result.sessionId ?? sessionId;
   assert.deepEqual(
     result.availableCommands,
@@ -712,7 +745,10 @@ async function exerciseWorkspace() {
             _meta: {
               lody: {
                 sessionConfig: {
-                  configOptionValues: { model: "localtest/fixture-alt" },
+                  configOptionValues: {
+                    model: "localtest/fixture-alt",
+                    permission_mode: "full-access",
+                  },
                 },
               },
             },
@@ -847,6 +883,206 @@ async function exerciseWorkspace() {
   );
 }
 
+async function exercisePermissions() {
+  const permDir = join(root, `perm-phase-${codemodeOnly}`);
+  await mkdir(permDir, { recursive: true });
+  const readableFile = join(permDir, "readonly.txt");
+  await writeFile(readableFile, "READ_OK");
+
+  const requests = [];
+  let decision = () => ({ outcome: { outcome: "cancelled" } });
+  const previousHandler = permissionHandler;
+  permissionHandler = async (request) => {
+    requests.push(request);
+    return decision(request);
+  };
+  try {
+    // 1. Default session starts in Ask mode.
+    const askSession = await start(
+      undefined,
+      [],
+      "localtest",
+      "resumeSession",
+      true,
+      { cwd: permDir, _meta: undefined },
+    );
+    const permOpt = askSession.configOptions.find(
+      (opt) => opt.id === "permission_mode",
+    );
+    assert.ok(permOpt, "Pi advertises permission_mode config option");
+    assert.equal(permOpt.category, "_permission");
+    assert.equal(permOpt.currentValue, "ask");
+    assert.deepEqual(
+      permOpt.options.map((o) => o.value),
+      ["ask", "full-access"],
+    );
+
+    // 2. Read-only tool and questionnaire run without requestPermission.
+    await askSession.prompt(
+      `WORKSPACE_TOOL:${JSON.stringify(["read", { path: readableFile }])}`,
+    );
+    await askSession.prompt("ASK_TEST");
+    assert.equal(
+      requests.length,
+      0,
+      "read-only tools and questionnaire must not trigger permission prompts in Ask",
+    );
+
+    // 3. Write denied -> file does not land on disk.
+    const deniedWrite = join(permDir, "denied-write.txt");
+    decision = () => ({
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+    await askSession.prompt(
+      `WORKSPACE_TOOL:${JSON.stringify(["write", { path: deniedWrite, content: "NOPE" }])}`,
+    );
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].toolCall.kind, "edit");
+    await assert.rejects(
+      access(deniedWrite),
+      "denied write must not create a file",
+    );
+
+    // 4. Write allowed -> file lands on disk.
+    const allowedWrite = join(permDir, "allowed-write.txt");
+    decision = () => ({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    await askSession.prompt(
+      `WORKSPACE_TOOL:${JSON.stringify(["write", { path: allowedWrite, content: "BEFORE" }])}`,
+    );
+    assert.equal(requests.length, 2);
+    assert.equal(await readFile(allowedWrite, "utf8"), "BEFORE");
+
+    // 5. Edit cancelled -> file stays unchanged; allowed -> file updated.
+    decision = () => ({ outcome: { outcome: "cancelled" } });
+    await askSession.prompt(
+      `WORKSPACE_TOOL:${JSON.stringify(["edit", { path: allowedWrite, oldText: "BEFORE", newText: "AFTER" }])}`,
+    );
+    assert.equal(requests.length, 3);
+    assert.equal(await readFile(allowedWrite, "utf8"), "BEFORE");
+    decision = () => ({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    await askSession.prompt(
+      `WORKSPACE_TOOL:${JSON.stringify(["edit", { path: allowedWrite, oldText: "BEFORE", newText: "AFTER" }])}`,
+    );
+    assert.equal(requests.length, 4);
+    assert.equal(await readFile(allowedWrite, "utf8"), "AFTER");
+
+    // 6. Bash denied -> no side effect; allowed -> side effect lands.
+    const bashTarget = join(permDir, "bash-out.txt");
+    decision = () => ({
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+    await askSession.prompt(
+      `WORKSPACE_TOOL:${JSON.stringify(["bash", { command: `echo RAN > "${bashTarget}"` }])}`,
+    );
+    assert.equal(requests.length, 5);
+    assert.equal(requests[4].toolCall.kind, "execute");
+    await assert.rejects(access(bashTarget), "denied bash must not execute");
+    decision = () => ({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    await askSession.prompt(
+      `WORKSPACE_TOOL:${JSON.stringify(["bash", { command: `echo RAN > "${bashTarget}"` }])}`,
+    );
+    assert.equal(requests.length, 6);
+    assert.equal((await readFile(bashTarget, "utf8")).trim(), "RAN");
+
+    // 7. MCP tool requires approval in Ask.
+    const mcpBefore = requests.length;
+    decision = () => ({
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+    await askSession.prompt("MCP_TEST");
+    assert.equal(requests.length, mcpBefore + 1);
+    assert.equal(requests.at(-1).toolCall.title, "mcp_fixture_echo");
+
+    // 8. Native subagent read runs directly; subagent write cannot bypass Ask.
+    const subReadBefore = requests.length;
+    await askSession.prompt(
+      `WORKSPACE_TOOL:${JSON.stringify(["subagent", { task: `WORKSPACE_CHILD:${readableFile}`, description: "Read-only child" }])}`,
+    );
+    assert.equal(
+      requests.length,
+      subReadBefore,
+      "read-only subagent must not prompt",
+    );
+
+    const subDeniedFile = join(permDir, "sub-denied.txt");
+    decision = () => ({
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+    await askSession.prompt(`PERM_SUB_WRITE:${subDeniedFile}`);
+    assert.equal(requests.length, subReadBefore + 1);
+    assert.ok(
+      requests.at(-1)._meta?.lody?.subagentRunId,
+      "subagent permission carries subagentRunId when subagentEvents is negotiated",
+    );
+    await assert.rejects(
+      access(subDeniedFile),
+      "denied subagent write must not touch disk",
+    );
+
+    const subAllowedFile = join(permDir, "sub-allowed.txt");
+    decision = () => ({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    await askSession.prompt(`PERM_SUB_WRITE:${subAllowedFile}`);
+    assert.equal(requests.length, subReadBefore + 2);
+    assert.equal(await readFile(subAllowedFile, "utf8"), "CHILD_WRITTEN");
+
+    // 9. Live switch to Full Access executes directly without prompting.
+    const switched = await askSession.client.setSessionConfigOption({
+      sessionId: askSession.id,
+      configId: "permission_mode",
+      value: "full-access",
+    });
+    assert.equal(
+      switched.configOptions.find((opt) => opt.id === "permission_mode")
+        ?.currentValue,
+      "full-access",
+    );
+    const fullBefore = requests.length;
+    const directWrite = join(permDir, "direct-write.txt");
+    await askSession.prompt(
+      `WORKSPACE_TOOL:${JSON.stringify(["write", { path: directWrite, content: "DIRECT" }])}`,
+    );
+    const directSubWrite = join(permDir, "direct-sub-write.txt");
+    await askSession.prompt(`PERM_SUB_WRITE:${directSubWrite}`);
+    assert.equal(
+      requests.length,
+      fullBefore,
+      "Full Access must not send requestPermission",
+    );
+    assert.equal(await readFile(directWrite, "utf8"), "DIRECT");
+    assert.equal(await readFile(directSubWrite, "utf8"), "CHILD_WRITTEN");
+
+    // 10. Switching back to Ask re-enforces approval immediately.
+    await askSession.client.setSessionConfigOption({
+      sessionId: askSession.id,
+      configId: "permission_mode",
+      value: "ask",
+    });
+    const reAskFile = join(permDir, "re-ask-denied.txt");
+    decision = () => ({
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+    await askSession.prompt(
+      `WORKSPACE_TOOL:${JSON.stringify(["write", { path: reAskFile, content: "NO" }])}`,
+    );
+    assert.equal(requests.length, fullBefore + 1);
+    await assert.rejects(access(reAskFile));
+    await askSession.close();
+    console.log(
+      `Permission modes smoke passed (${codemodeOnly ? "codemode only" : "ordinary tools"}): Ask default, read/questionnaire bypass, write/edit/bash/MCP/subagent approval & denial, live Ask<->Full Access switch`,
+    );
+  } finally {
+    permissionHandler = previousHandler;
+  }
+}
+
 async function exerciseTurnFork() {
   const source = await start();
   assert.equal(source.capabilities._meta.lody.forkAtTurn.version, 1);
@@ -933,6 +1169,7 @@ async function exercise(mode) {
     : {};
   await writeFile(join(profile, "settings.json"), JSON.stringify(settings));
   await exerciseWorkspace();
+  await exercisePermissions();
   await exerciseTurnFork();
   bodies.length = 0;
   updates.length = 0;

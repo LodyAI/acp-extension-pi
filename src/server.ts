@@ -24,6 +24,11 @@ import { PI_EXTENSIONS_ENV, parsePiLaunchArgs } from "./extensions.js";
 import { resolvePiLaunch } from "./launch.js";
 import { MCP_CONFIG_ENV } from "./mcp.js";
 import {
+  DEFAULT_PERMISSION_MODE,
+  PERMISSION_CONFIG_ENV,
+  writePermissionModeFile,
+} from "./permission.js";
+import {
   forkPiSession,
   listPiSessions,
   validateSessionCwd,
@@ -191,8 +196,10 @@ export function serve(stream: Stream, piArgs: string[] = []) {
       const configDirectory = mkdtempSync(join(tmpdir(), "lody-pi-config-"));
       const configPath = join(configDirectory, "servers.json");
       const workspacePath = join(configDirectory, "workspace.json");
+      const permissionPath = join(configDirectory, "permission.json");
       writeFileSync(configPath, "[]", { mode: 0o600 });
       writeFileSync(workspacePath, JSON.stringify(workspace), { mode: 0o600 });
+      writePermissionModeFile(permissionPath, DEFAULT_PERMISSION_MODE);
       const { command, args: launchArgs } = resolvePiLaunch([
         ...parsed.args,
         "--mode",
@@ -210,6 +217,7 @@ export function serve(stream: Stream, piArgs: string[] = []) {
           ...process.env,
           [MCP_CONFIG_ENV]: configPath,
           [WORKSPACE_CONFIG_ENV]: workspacePath,
+          [PERMISSION_CONFIG_ENV]: permissionPath,
           [PI_EXTENSIONS_ENV]: JSON.stringify(parsed.extensions),
         },
         stdio: ["pipe", "pipe", "pipe"],
@@ -247,6 +255,10 @@ export function serve(stream: Stream, piArgs: string[] = []) {
               mode: 0o600,
             });
           },
+          configurePermission: async (mode) => {
+            if (closing) throw new Error("ACP connection closed");
+            writePermissionModeFile(permissionPath, mode);
+          },
           configureMcp: async (servers) => {
             // Configuration exclusion keeps this write before the next runtime loads it.
             if (closing) throw new Error("ACP connection closed");
@@ -266,6 +278,7 @@ export function serve(stream: Stream, piArgs: string[] = []) {
               .catch(close);
           },
           question: (request) => client.createElicitation(request),
+          requestPermission: (request) => client.requestPermission(request),
         },
         (error) => diagnostics.decorateError(error),
       );
