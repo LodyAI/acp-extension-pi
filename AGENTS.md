@@ -24,11 +24,13 @@ workspace packages or reimplement Pi's executor.
   ACP checklist updates to Lody; never create another todo store or bidirectional sync.
 - Subagent execution owns task ids, status, output and child cancellation. Lody
   receives Core task metadata and list/output/cancel methods. Parent tools await
-  child exit; child agents have built-in Pi tools, no questionnaire or subagent
-  extension. They inherit thinking, cwd and the same explicit extension list,
-  not the parent's MCP clients. The model is the tool's optional available
-  `provider/model-id`, else the parent's; reject others before launch.
-  Process-local task queries do not resume or replay a terminated child.
+  child exit; child agents run in RPC mode so Ask-mode tool approvals bridge
+  through the parent to ACP `requestPermission`, have built-in Pi tools, and no
+  questionnaire or subagent extension. They inherit thinking, cwd, permission mode
+  and the same explicit extension list, not the parent's MCP clients. The model is
+  the tool's optional available `provider/model-id`, else the parent's; reject
+  others before launch. Process-local task queries do not resume or replay a
+  terminated child.
 - Negotiated Core subagent events replace legacy live task cards, not execution
   ownership or billing. Stream child JSONL through the adapter; run IDs do not
   authorize legacy task-ID controls. Keep non-negotiated clients compatible.
@@ -75,8 +77,14 @@ workspace packages or reimplement Pi's executor.
   Activation publishes one command catalog in the session response (Lody capability
   discovery) and ACP available_commands_update. Pi owns discovered commands; the
   adapter adds only stats/compact and hides its private steering command.
-  No permission modes, arbitrary plugin compatibility, TUI, Plan Mode, runtime
-  preset/tools plugins or detached subagent jobs in V1.
+  Permission modes expose `permission_mode` (`category: "_permission"`) with `ask`
+  (default) and `full-access` via startup `_meta.lody.sessionConfig` and live
+  `session/set_config_option`. Ask mode intercepts side-effecting and unknown tools
+  (including Codemode nested calls and native subagents) before execution via ACP
+  `requestPermission`, failing closed on denial, cancellation, or disconnect while
+  allowing built-in read-only tools and questionnaire interaction directly; tool
+  approval is not an OS sandbox. No arbitrary plugin compatibility, TUI, Plan Mode,
+  runtime preset/tools plugins or detached subagent jobs in V1.
 - Tests use synthetic inputs and explicit signals, no real sleeps or commercial
   providers. Unit tests protect wire contracts; smoke drives the official CLI
   through a local deterministic model endpoint, with an opted-in synthetic

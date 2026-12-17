@@ -8,6 +8,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { PI_PATH_ENV } from "../src/launch.js";
+import { PERMISSION_PREFIX } from "../src/permission.js";
 import { registerSubagents } from "../src/subagents.js";
 
 type SubagentTool = ToolDefinition & {
@@ -20,15 +21,29 @@ type SubagentTool = ToolDefinition & {
   ) => Promise<unknown>;
 };
 
-// A fake Pi that records the argv it receives, then exits. Mirrors how npm
-// installs Pi: a `.cmd` shim on Windows, an executable script elsewhere.
-function createRecorderShim(directory: string): string {
-  writeFileSync(
-    join(directory, "recorder.mjs"),
-    'import { writeFileSync } from "node:fs";\n' +
-      'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", provider: "worker", model: "actual", thinkingLevel: "off" } }));\n' +
-      "writeFileSync(process.env.RECORDER_OUT, JSON.stringify(process.argv.slice(2)));\n",
-  );
+// A fake Pi RPC peer that records argv and JSONL stdin commands, optionally
+// exercises permission/dialog requests, then exits on stdin EOF.
+function createRpcShim(directory: string, scriptBody?: string): string {
+  const defaultBody = `
+import { writeFileSync } from "node:fs";
+import readline from "node:readline";
+const received = [];
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  received.push(cmd);
+  if (cmd.type === "prompt") {
+    console.log(JSON.stringify({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } }));
+    console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", provider: "worker", model: "actual", thinkingLevel: "off" } }));
+    console.log(JSON.stringify({ type: "agent_settled" }));
+  }
+});
+rl.on("close", () => {
+  writeFileSync(process.env.RECORDER_OUT, JSON.stringify({ argv: process.argv.slice(2), received }));
+});
+`;
+  writeFileSync(join(directory, "recorder.mjs"), scriptBody ?? defaultBody);
 
   if (process.platform === "win32") {
     const shimPath = join(directory, "recorder.cmd");
@@ -48,10 +63,17 @@ function createRecorderShim(directory: string): string {
   return shimPath;
 }
 
-async function runSubagent(input: Record<string, unknown>) {
+async function runSubagent(
+  input: Record<string, unknown>,
+  options: {
+    scriptBody?: string;
+    hasUI?: boolean;
+    confirm?: ReturnType<typeof vi.fn>;
+  } = {},
+) {
   const directory = mkdtempSync(join(tmpdir(), "subagent-test-"));
-  const shimPath = createRecorderShim(directory);
-  const outputPath = join(directory, "argv.json");
+  const shimPath = createRpcShim(directory, options.scriptBody);
+  const outputPath = join(directory, "record.json");
 
   let tool: SubagentTool | undefined;
   const pi = {
@@ -70,6 +92,10 @@ async function runSubagent(input: Record<string, unknown>) {
   process.env.RECORDER_OUT = outputPath;
   try {
     await tool!.execute("call-1", input, undefined, undefined, {
+      hasUI: options.hasUI ?? true,
+      ui: {
+        confirm: options.confirm ?? vi.fn(async () => false),
+      },
       model: { provider: "test", id: "model" },
       modelRegistry: {
         getAvailable: () => [
@@ -83,8 +109,12 @@ async function runSubagent(input: Record<string, unknown>) {
       },
       cwd: directory,
     } as unknown as ExtensionContext);
+    const recorded = JSON.parse(readFileSync(outputPath, "utf8")) as {
+      argv: string[];
+      received: Record<string, unknown>[];
+    };
     return {
-      argv: JSON.parse(readFileSync(outputPath, "utf8")) as string[],
+      ...recorded,
       events,
     };
   } finally {
@@ -98,10 +128,14 @@ async function runSubagent(input: Record<string, unknown>) {
 const modelArg = (argv: string[]) => argv[argv.indexOf("--model") + 1];
 
 describe("registerSubagents", () => {
-  it("passes the raw task text to the child process without shell interpolation", async () => {
+  it("passes the raw task text to the child RPC process without shell interpolation", async () => {
     const task = "Please explain why %PATH% is different here & echo PWNED";
-    const { argv } = await runSubagent({ task, description: "test" });
-    expect(argv).toContain(task);
+    const { argv, received } = await runSubagent({ task, description: "test" });
+    expect(argv).toContain("--mode");
+    expect(argv).toContain("rpc");
+    expect(received).toContainEqual(
+      expect.objectContaining({ type: "prompt", message: task }),
+    );
     expect(modelArg(argv)).toBe("test/model");
   });
 
@@ -144,5 +178,82 @@ describe("registerSubagents", () => {
     await expect(
       runSubagent({ task: "review", description: "test", model: "bulk/x" }),
     ).rejects.toThrow(/: m0, m1, .*, m19 and 5 more$/);
+  });
+
+  it("bridges child permission requests to parent confirmation and cancels non-permission dialogs", async () => {
+    const scriptBody = `
+import { writeFileSync } from "node:fs";
+import readline from "node:readline";
+const received = [];
+const rl = readline.createInterface({ input: process.stdin });
+let seenResponses = 0;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  received.push(cmd);
+  if (cmd.type === "prompt") {
+    console.log(JSON.stringify({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } }));
+    console.log(JSON.stringify({
+      type: "extension_ui_request",
+      id: "child-perm-allow",
+      method: "confirm",
+      title: ${JSON.stringify(PERMISSION_PREFIX)} + JSON.stringify({ toolCallId: "c1", toolName: "write", input: { path: "out.txt" } }),
+      message: "Allow write on out.txt",
+    }));
+    console.log(JSON.stringify({
+      type: "extension_ui_request",
+      id: "child-perm-deny",
+      method: "confirm",
+      title: ${JSON.stringify(PERMISSION_PREFIX)} + JSON.stringify({ toolCallId: "c2", toolName: "bash", input: { command: "rm -rf ." } }),
+      message: "Allow bash",
+    }));
+    console.log(JSON.stringify({
+      type: "extension_ui_request",
+      id: "child-question",
+      method: "input",
+      title: "Not allowed in subagent",
+    }));
+  } else if (cmd.type === "extension_ui_response") {
+    seenResponses += 1;
+    if (seenResponses === 3) {
+      console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", provider: "worker", model: "actual", thinkingLevel: "off" } }));
+      console.log(JSON.stringify({ type: "agent_settled" }));
+    }
+  }
+});
+rl.on("close", () => {
+  writeFileSync(process.env.RECORDER_OUT, JSON.stringify({ argv: process.argv.slice(2), received }));
+});
+`;
+    const confirm = vi.fn(async (title: string) => {
+      const payload = JSON.parse(title.slice(PERMISSION_PREFIX.length)) as {
+        toolCallId: string;
+        subagentTaskId?: string;
+        subagentDescription?: string;
+      };
+      expect(payload.subagentTaskId).toBeTruthy();
+      expect(payload.subagentDescription).toBe("Edit files");
+      return payload.toolCallId === "c1";
+    });
+    const { received } = await runSubagent(
+      { task: "do work", description: "Edit files" },
+      { scriptBody, confirm },
+    );
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(received).toContainEqual({
+      type: "extension_ui_response",
+      id: "child-perm-allow",
+      confirmed: true,
+    });
+    expect(received).toContainEqual({
+      type: "extension_ui_response",
+      id: "child-perm-deny",
+      cancelled: true,
+    });
+    expect(received).toContainEqual({
+      type: "extension_ui_response",
+      id: "child-question",
+      cancelled: true,
+    });
   });
 });

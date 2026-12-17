@@ -11,6 +11,19 @@ import type { LodySubagentTask, LodyTaskMeta } from "acp-extension-core";
 import { z } from "zod";
 import { PI_EXTENSIONS_ENV } from "./extensions.js";
 import { resolvePiLaunch } from "./launch.js";
+import {
+  PERMISSION_PREFIX,
+  formatPermissionMessage,
+  permissionRequestPayloadSchema,
+  type PermissionRequestPayload,
+} from "./permission.js";
+
+const FIRE_AND_FORGET_UI_METHODS = new Set([
+  "notify",
+  "setStatus",
+  "setWidget",
+  "setTitle",
+]);
 
 const MAX_OUTPUT = 64 * 1024;
 type Task = {
@@ -67,8 +80,7 @@ export function registerSubagents(
       );
       const { command, args: launchArgs } = resolvePiLaunch([
         "--mode",
-        "json",
-        "-p",
+        "rpc",
         "--no-session",
         "--no-extensions",
         "-e",
@@ -80,17 +92,37 @@ export function registerSubagents(
         pi.getThinkingLevel(),
         "-e",
         fileURLToPath(new URL("./child-context.js", import.meta.url)),
-        "--",
-        args.task,
       ]);
       const proc = spawn(command, launchArgs, {
         cwd: ctx.cwd,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe"],
         // Stay in the parent Pi process group so adapter shutdown also kills
         // children if Pi cannot finish its cooperative shutdown hook.
         detached: false,
         windowsHide: true,
       });
+      const childAbort = new AbortController();
+      proc.stdin!.on("error", () => {});
+      const sendChild = (value: Record<string, unknown>) => {
+        if (!proc.stdin || proc.stdin.destroyed || proc.stdin.writableEnded)
+          return;
+        try {
+          proc.stdin.write(JSON.stringify(value) + "\n");
+        } catch {
+          /* Child stdin closed. */
+        }
+      };
+      const endChildInput = () => {
+        if (!proc.stdin || proc.stdin.destroyed || proc.stdin.writableEnded)
+          return;
+        try {
+          proc.stdin.end();
+        } catch {
+          /* Child stdin closed. */
+        }
+      };
+      const promptRequestId = "subagent-prompt";
+      sendChild({ id: promptRequestId, type: "prompt", message: args.task });
       let finish!: () => void;
       let cancellation: Promise<void> | undefined;
       let forced: ReturnType<typeof setTimeout> | undefined;
@@ -166,6 +198,8 @@ export function registerSubagents(
         cancel: () => {
           if (info.status !== "running") return task.finished;
           cancellation ??= (async () => {
+            childAbort.abort();
+            endChildInput();
             kill(false);
             forced = setTimeout(() => kill(true), 1000);
             await task.finished;
@@ -194,6 +228,98 @@ export function registerSubagents(
           if (!line.trim()) continue;
           try {
             const event = JSON.parse(line);
+            if (event.type === "response" && event.id === promptRequestId) {
+              if (event.success === false) {
+                failed = true;
+                info.stopReason =
+                  typeof event.error === "string" && event.error
+                    ? event.error
+                    : "Subagent prompt failed";
+                endChildInput();
+              } else if (event.data?.disposition === "handled") {
+                endChildInput();
+              }
+              continue;
+            }
+            if (event.type === "agent_settled") {
+              endChildInput();
+              continue;
+            }
+            if (event.type === "extension_ui_request") {
+              if (
+                typeof event.method === "string" &&
+                FIRE_AND_FORGET_UI_METHODS.has(event.method)
+              )
+                continue;
+              if (typeof event.id !== "string") continue;
+              const childRequestId = event.id;
+              if (
+                event.method === "confirm" &&
+                typeof event.title === "string" &&
+                event.title.startsWith(PERMISSION_PREFIX) &&
+                ctx.hasUI &&
+                !childAbort.signal.aborted
+              ) {
+                let parsedPayload: PermissionRequestPayload | undefined;
+                try {
+                  const parsed = permissionRequestPayloadSchema.safeParse(
+                    JSON.parse(event.title.slice(PERMISSION_PREFIX.length)),
+                  );
+                  if (parsed.success) parsedPayload = parsed.data;
+                } catch {
+                  parsedPayload = undefined;
+                }
+                if (!parsedPayload) {
+                  sendChild({
+                    type: "extension_ui_response",
+                    id: childRequestId,
+                    cancelled: true,
+                  });
+                  continue;
+                }
+                const enrichedPayload: PermissionRequestPayload = {
+                  ...parsedPayload,
+                  subagentTaskId: id,
+                  subagentDescription: args.description,
+                };
+                const confirmMessage =
+                  typeof event.message === "string"
+                    ? event.message
+                    : formatPermissionMessage(enrichedPayload);
+                void (async () => {
+                  let confirmed = false;
+                  try {
+                    confirmed = await ctx.ui.confirm(
+                      PERMISSION_PREFIX + JSON.stringify(enrichedPayload),
+                      confirmMessage,
+                      { signal: childAbort.signal },
+                    );
+                  } catch {
+                    confirmed = false;
+                  }
+                  if (confirmed === true && !childAbort.signal.aborted) {
+                    sendChild({
+                      type: "extension_ui_response",
+                      id: childRequestId,
+                      confirmed: true,
+                    });
+                  } else {
+                    sendChild({
+                      type: "extension_ui_response",
+                      id: childRequestId,
+                      cancelled: true,
+                    });
+                  }
+                })();
+                continue;
+              }
+              sendChild({
+                type: "extension_ui_response",
+                id: childRequestId,
+                cancelled: true,
+              });
+              continue;
+            }
             if (event.type === "message_start") messageId = randomUUID();
             if (
               [
@@ -296,6 +422,7 @@ export function registerSubagents(
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
       proc.once("close", (code) => {
+        childAbort.abort();
         if (forced) clearTimeout(forced);
         signal?.removeEventListener("abort", abort);
         info.status = cancellation

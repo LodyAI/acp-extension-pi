@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { registerMcpTools } from "./mcp.js";
 import { registerBuiltinTools } from "./builtin-tools.js";
+import { registerPermissionGuard } from "./permission.js";
 import { registerSubagents } from "./subagents.js";
 import { readWorkspace, workspaceContext } from "./workspace.js";
 /** Loaded inside Pi. Identity travels as native custom-message metadata, never model text. */
@@ -33,6 +34,7 @@ export default async function lodyExtension(pi: ExtensionAPI): Promise<void> {
   });
   registerBuiltinTools(pi, emit);
   const subagent = registerSubagents(pi, emit);
+  registerPermissionGuard(pi, "parent");
   pi.on("session_before_tree", (_event, ctx) => {
     ctx.ui.notify(
       "Native tree navigation is not supported through ACP; the current branch is unchanged.",

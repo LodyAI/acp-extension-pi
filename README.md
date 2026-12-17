@@ -23,7 +23,8 @@ node dist/index.js --provider <provider> --model <model>
 Startup accepts --provider, --model and --thinking plus repeatable
 -e/--extension flags naming an existing absolute or ~/ file or directory.
 Authenticate/configure models through Pi on the execution machine. ACP
-configuration also exposes model and thinking selection. stdout is ACP;
+configuration also exposes model, thinking, and permission mode (`permission_mode`,
+category `_permission`: `ask` default, `full-access`) selection. stdout is ACP;
 stderr contains diagnostics.
 
 `LODY_PI_PATH` can select another Pi executable. It must support the Pi 1.4
@@ -72,6 +73,15 @@ runtime is still required before this reaches Lody's installed Pi provider.
 - Per-response token usage by model (including compaction summaries and
   subagents), native context snapshots, automatic compaction activity and /compact.
 - ACP-selected stdio and streamable HTTP MCP tools with text/image results and cancellation. Legacy SSE and ACP transports are not supported.
+- Permission modes via `permission_mode` (`category: "_permission"`): `ask` (default)
+  and `full-access`, selectable via startup `_meta.lody.sessionConfig` and live
+  `session/set_config_option`. In `ask`, write/edit/bash/powershell, MCP tools, and
+  unknown/extension tools — including Codemode nested tool calls and native subagent
+  tool calls — request ACP `requestPermission` before execution and fail closed on
+  denial, cancellation, or disconnect, while built-in read-only tools (`read`, `grep`,
+  `find`, `ls`), `todo`, and `questionnaire` continue directly. In `full-access`,
+  tools execute directly without approval prompts. Tool approval does not provide an
+  OS sandbox.
 - Questionnaire: one or more questions in Lody's existing question card.
 - Todo: list/add/toggle/clear through Lody's existing checklist.
 - Subagent: native Lody task lifecycle, list, output and individual cancellation.
@@ -129,11 +139,13 @@ checklist updates are a display projection. There is no second todo database.
 Todo completion maps to pending/completed; the tool does not invent in-progress
 status. The /todos terminal window is not provided.
 
-Subagent launches an isolated official Pi child and waits for exit. It uses the
+Subagent launches an isolated official Pi child in RPC mode and waits for exit. It uses the
 optional `model` argument (`provider/model-id`, which must be an available Pi
 model) or else the parent's model. It inherits the parent's thinking level
-(clamped by Pi to the child model), cwd and the same explicitly selected
-extension paths, and uses Pi's built-in tools. It does not inherit MCP clients
+(clamped by Pi to the child model), cwd, permission mode, and the same explicitly selected
+extension paths, and uses Pi's built-in tools. In `ask` mode, child side-effecting or unknown
+tool calls bridge through the parent to ACP `requestPermission` and fail closed on denial or
+cancellation. It does not inherit MCP clients
 or load the packaged questionnaire/subagent adapter extension.
 The execution owner generates task ids and supplies Core task metadata; Lody
 presents the native task UI and forwards list/output/cancel requests.
@@ -180,7 +192,7 @@ V1 does not support arbitrary community or official-example plugin
 compatibility, remote or package-spec extension sources, ambient or project
 extension discovery, Plan Mode, presets/tool-selection plugins,
 extension-triggered compaction,
-hot reload, handoff/session-navigation plugins, permission/environment plugins,
+hot reload, handoff/session-navigation plugins, third-party permission/environment plugins,
 terminal UI adaptation, background child jobs or recursive subagent tools.
 
 ## Validation

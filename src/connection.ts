@@ -29,6 +29,17 @@ import {
   buildModelCapabilitiesMeta,
   modelCapabilitySchema,
 } from "./model-capabilities.js";
+import {
+  DEFAULT_PERMISSION_MODE,
+  PERMISSION_ALLOW_OPTION_ID,
+  PERMISSION_MODE_CONFIG_ID,
+  PERMISSION_PREFIX,
+  buildAcpPermissionRequest,
+  buildPermissionConfigOption,
+  permissionModeSchema,
+  permissionRequestPayloadSchema,
+  type PermissionMode,
+} from "./permission.js";
 
 const modelSchema = z.object({
   provider: z.string(),
@@ -77,10 +88,11 @@ const startupConfigSchema = z.object({
     }),
   }),
 });
-const questionSchema = z.object({
+const uiRequestSchema = z.object({
   id: z.string(),
   method: z.string(),
   title: z.string().optional(),
+  message: z.string().optional(),
 });
 const todosSchema = z.object({
   todos: z.array(z.object({ text: z.string(), done: z.boolean() })),
@@ -229,12 +241,16 @@ type Host = {
   subagentEvents?: boolean;
   configureMcp: (servers: acp.McpServer[]) => Promise<void>;
   configureWorkspace: (workspace: Workspace) => Promise<void>;
+  configurePermission: (mode: PermissionMode) => Promise<void>;
   update: (notification: acp.SessionNotification) => Promise<void>;
   extension: (method: string, params: Record<string, unknown>) => Promise<void>;
   usage: (usage: SessionUsageUpdate) => void;
   question: (
     request: acp.CreateElicitationRequest,
   ) => Promise<acp.CreateElicitationResponse>;
+  requestPermission: (
+    request: acp.RequestPermissionRequest,
+  ) => Promise<acp.RequestPermissionResponse>;
 };
 
 /** Translates the ACP control contract to the pinned Pi JSONL runtime. */
@@ -261,7 +277,8 @@ export class PiRpcConnection implements AgentConnection {
   private cwd = "";
   private active?: Run;
   private configuring = false;
-  private readonly questions = new Map<string, () => Promise<void>>();
+  private permissionMode: PermissionMode = DEFAULT_PERMISSION_MODE;
+  private readonly pendingUi = new Map<string, () => Promise<void>>();
   private readonly controls = new Map<
     string,
     ReturnType<typeof deferred<unknown>>
@@ -292,7 +309,7 @@ export class PiRpcConnection implements AgentConnection {
       (error) => {
         for (const runs of this.subagentRuns.values())
           void runs.disconnect().catch(() => undefined);
-        this.questions.clear();
+        this.pendingUi.clear();
         this.active?.reject(error);
         this.active?.settled.reject(error);
         for (const request of this.controls.values()) request.reject(error);
@@ -319,6 +336,8 @@ export class PiRpcConnection implements AgentConnection {
     return this.configure(async () => {
       this.cwd = workspace.cwd;
       await this.host.configureWorkspace(workspace);
+      await this.host.configurePermission(DEFAULT_PERMISSION_MODE);
+      this.permissionMode = DEFAULT_PERMISSION_MODE;
       await this.host.configureMcp(request.mcpServers ?? []);
       this.steerCommand = "";
       this.mcpStartupError = undefined;
@@ -347,6 +366,8 @@ export class PiRpcConnection implements AgentConnection {
     return this.configure(async () => {
       this.cwd = workspace.cwd;
       await this.host.configureWorkspace(workspace);
+      await this.host.configurePermission(DEFAULT_PERMISSION_MODE);
+      this.permissionMode = DEFAULT_PERMISSION_MODE;
       await this.host.configureMcp(request.mcpServers ?? []);
       this.steerCommand = "";
       this.mcpStartupError = undefined;
@@ -384,6 +405,12 @@ export class PiRpcConnection implements AgentConnection {
       const thinking = values.thinking;
       if (typeof thinking === "string")
         await this.setOption("thinking", thinking);
+      const permission = values[PERMISSION_MODE_CONFIG_ID];
+      if (permission !== undefined) {
+        if (typeof permission !== "string")
+          throw new Error("Pi permission mode requires a select value");
+        await this.setOption(PERMISSION_MODE_CONFIG_ID, permission);
+      }
     }
     const state = await this.readState();
     if (!state.sessionFile)
@@ -590,6 +617,7 @@ export class PiRpcConnection implements AgentConnection {
           currentValue: state.thinkingLevel,
           options: levels.map((value) => ({ value, name: value })),
         },
+        buildPermissionConfigOption(this.permissionMode),
       ],
       capabilityMeta: capabilityModels.success
         ? buildModelCapabilitiesMeta(capabilityModels.data.models)
@@ -619,6 +647,12 @@ export class PiRpcConnection implements AgentConnection {
           `Pi thinking level is unavailable for this model: ${value}`,
         );
       await this.rpc.request("set_thinking_level", { level: value });
+    } else if (id === PERMISSION_MODE_CONFIG_ID) {
+      const parsed = permissionModeSchema.safeParse(value);
+      if (!parsed.success)
+        throw new Error(`Pi permission mode is unavailable: ${value}`);
+      await this.host.configurePermission(parsed.data);
+      this.permissionMode = parsed.data;
     } else throw new Error(`Unsupported Pi configuration option: ${id}`);
   }
 
@@ -737,7 +771,7 @@ export class PiRpcConnection implements AgentConnection {
           key,
           run.cancelled ? "Cancelled" : "Pi ended without an activity result",
         ).catch(() => undefined);
-      await this.cancelQuestions().catch(() => undefined);
+      await this.cancelPendingUi().catch(() => undefined);
       if (this.active === run) this.active = undefined;
       run.finished.resolve();
     }
@@ -787,7 +821,7 @@ export class PiRpcConnection implements AgentConnection {
   private async abort(): Promise<void> {
     const pending = this.pendingSteer;
     try {
-      await this.cancelQuestions();
+      await this.cancelPendingUi();
       // clear_queue alone cannot see messages already drained into Pi's agent loop.
       // abort waits for idle; drain observes their message_start before classifying delivery.
       await this.rpc.request("clear_queue");
@@ -1122,7 +1156,7 @@ export class PiRpcConnection implements AgentConnection {
       this.pendingSteer?.applied.reject(
         new Error("Pi extension runtime stopped"),
       );
-      await this.cancelQuestions();
+      await this.cancelPendingUi();
       return;
     }
     if (event.type === "lody_steer_refused") {
@@ -1146,9 +1180,16 @@ export class PiRpcConnection implements AgentConnection {
         await this.notice(notice.message, notice.notifyType);
         return;
       }
-      const request = questionSchema.parse(event);
+      const request = uiRequestSchema.parse(event);
       // Do not block the wire/notification queue on a human response.
-      void this.question(request).catch(() => undefined);
+      if (
+        request.method === "confirm" &&
+        request.title?.startsWith(PERMISSION_PREFIX)
+      ) {
+        void this.permission(request).catch(() => undefined);
+      } else {
+        void this.question(request).catch(() => undefined);
+      }
       return;
     }
     const run = this.active;
@@ -1491,7 +1532,7 @@ export class PiRpcConnection implements AgentConnection {
         ? path.resolve(this.cwd, args.path)
         : undefined;
     const kind: acp.ToolKind =
-      tool.toolName === "bash"
+      tool.toolName === "bash" || tool.toolName === "powershell"
         ? "execute"
         : tool.toolName === "read"
           ? "read"
@@ -1533,8 +1574,63 @@ export class PiRpcConnection implements AgentConnection {
     };
   }
 
+  private async permission(
+    request: z.infer<typeof uiRequestSchema>,
+  ): Promise<void> {
+    const run = this.active;
+    const cancel = () =>
+      this.rpc.send({
+        type: "extension_ui_response",
+        id: request.id,
+        cancelled: true,
+      });
+    if (
+      request.method !== "confirm" ||
+      !request.title?.startsWith(PERMISSION_PREFIX) ||
+      !run ||
+      run.completed ||
+      run.cancelled ||
+      !this.sessionId ||
+      !this.steerCommand
+    )
+      return cancel();
+    const respond = async (fields: Record<string, unknown>): Promise<void> => {
+      if (!this.pendingUi.delete(request.id)) return;
+      await this.rpc.send({
+        type: "extension_ui_response",
+        id: request.id,
+        ...fields,
+      });
+    };
+    this.pendingUi.set(request.id, () => respond({ cancelled: true }));
+    try {
+      const payload = permissionRequestPayloadSchema.parse(
+        JSON.parse(request.title.slice(PERMISSION_PREFIX.length)),
+      );
+      const response = await this.host.requestPermission(
+        buildAcpPermissionRequest({
+          sessionId: this.sessionId,
+          cwd: this.cwd,
+          payload,
+          includeSubagentRunId: this.host.subagentEvents === true,
+        }),
+      );
+      if (
+        this.active !== run ||
+        run.cancelled ||
+        run.completed ||
+        response.outcome.outcome !== "selected" ||
+        response.outcome.optionId !== PERMISSION_ALLOW_OPTION_ID
+      )
+        return respond({ confirmed: false });
+      return respond({ confirmed: true });
+    } catch {
+      await respond({ cancelled: true });
+    }
+  }
+
   private async question(
-    request: z.infer<typeof questionSchema>,
+    request: z.infer<typeof uiRequestSchema>,
   ): Promise<void> {
     const run = this.active;
     const cancel = () =>
@@ -1554,14 +1650,14 @@ export class PiRpcConnection implements AgentConnection {
     )
       return cancel();
     const respond = async (fields: Record<string, unknown>): Promise<void> => {
-      if (!this.questions.delete(request.id)) return;
+      if (!this.pendingUi.delete(request.id)) return;
       await this.rpc.send({
         type: "extension_ui_response",
         id: request.id,
         ...fields,
       });
     };
-    this.questions.set(request.id, () => respond({ cancelled: true }));
+    this.pendingUi.set(request.id, () => respond({ cancelled: true }));
     try {
       const form = z
         .object({ toolCallId: z.string(), questions: questionsSchema })
@@ -1644,8 +1740,8 @@ export class PiRpcConnection implements AgentConnection {
     }
   }
 
-  private async cancelQuestions(): Promise<void> {
-    await Promise.all([...this.questions.values()].map((cancel) => cancel()));
+  private async cancelPendingUi(): Promise<void> {
+    await Promise.all([...this.pendingUi.values()].map((cancel) => cancel()));
   }
 
   /** Freeze an active source while native fork copies its durable history. */
