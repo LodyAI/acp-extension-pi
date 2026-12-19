@@ -12,6 +12,10 @@ import { z } from "zod";
 import { PI_EXTENSIONS_ENV } from "./extensions.js";
 import { resolvePiLaunch } from "./launch.js";
 import {
+  filterAllowedProviderModels,
+  parseAllowedProviders,
+} from "./model-capabilities.js";
+import {
   PERMISSION_PREFIX,
   formatPermissionMessage,
   permissionRequestPayloadSchema,
@@ -493,7 +497,10 @@ export function registerSubagents(
 }
 
 function resolveModel(ctx: ExtensionContext, requested: string): string {
-  const available = ctx.modelRegistry.getAvailable();
+  const available = filterAllowedProviderModels(
+    ctx.modelRegistry.getAvailable(),
+    parseAllowedProviders(),
+  );
   const slash = requested.indexOf("/");
   const provider = requested.slice(0, slash);
   const match = available.find(

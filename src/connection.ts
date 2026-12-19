@@ -27,7 +27,9 @@ import { QUESTION_PREFIX, questionsSchema } from "./builtin-tools.js";
 import { BlockDeltaSequencer, type BlockDelta } from "./block-deltas.js";
 import {
   buildModelCapabilitiesMeta,
+  filterAllowedProviderModels,
   modelCapabilitySchema,
+  parseAllowedProviders,
 } from "./model-capabilities.js";
 import {
   DEFAULT_PERMISSION_MODE,
@@ -578,9 +580,11 @@ export class PiRpcConnection implements AgentConnection {
     const state = rawState;
     if (!state.sessionFile)
       throw new Error("Pi did not provide a persistent session file");
-    const models = z
-      .object({ models: z.array(modelSchema) })
-      .parse(rawModels).models;
+    const allowedProviders = parseAllowedProviders();
+    const models = filterAllowedProviderModels(
+      z.object({ models: z.array(modelSchema) }).parse(rawModels).models,
+      allowedProviders,
+    );
     const levels = z
       .object({ levels: z.array(z.string()) })
       .parse(rawLevels).levels;
@@ -620,16 +624,24 @@ export class PiRpcConnection implements AgentConnection {
         buildPermissionConfigOption(this.permissionMode),
       ],
       capabilityMeta: capabilityModels.success
-        ? buildModelCapabilitiesMeta(capabilityModels.data.models)
+        ? buildModelCapabilitiesMeta(
+            filterAllowedProviderModels(
+              capabilityModels.data.models,
+              allowedProviders,
+            ),
+          )
         : undefined,
     };
   }
 
   private async setOption(id: string, value: string): Promise<void> {
     if (id === "model") {
-      const models = z
-        .object({ models: z.array(modelSchema) })
-        .parse(await this.rpc.request("get_available_models")).models;
+      const models = filterAllowedProviderModels(
+        z
+          .object({ models: z.array(modelSchema) })
+          .parse(await this.rpc.request("get_available_models")).models,
+        parseAllowedProviders(),
+      );
       const model = models.find(
         (candidate) => `${candidate.provider}/${candidate.id}` === value,
       );

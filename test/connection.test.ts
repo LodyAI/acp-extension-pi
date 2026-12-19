@@ -1733,7 +1733,10 @@ describe("native Pi connection", () => {
     });
     expect(
       p.commands.find((command) => command.type === "set_model"),
-    ).toMatchObject({ provider: "fixture", modelId: "one" });
+    ).toMatchObject({
+      provider: "fixture",
+      modelId: "one",
+    });
     expect(p.state.model.id).toBe("one");
     p.close();
   });
@@ -1755,7 +1758,10 @@ describe("native Pi connection", () => {
     });
     expect(
       p.commands.find((command) => command.type === "set_model"),
-    ).toMatchObject({ provider: "fixture", modelId: "one" });
+    ).toMatchObject({
+      provider: "fixture",
+      modelId: "one",
+    });
     expect(p.state.model.id).toBe("one");
     p.close();
   });
@@ -1778,7 +1784,10 @@ describe("native Pi connection", () => {
     });
     expect(
       p.commands.find((command) => command.type === "set_model"),
-    ).toMatchObject({ provider: "fixture", modelId: "one" });
+    ).toMatchObject({
+      provider: "fixture",
+      modelId: "one",
+    });
     expect(p.state.model.id).toBe("one");
     expect(p.state.thinkingLevel).toBe("high");
     p.close();
@@ -1923,6 +1932,79 @@ describe("native Pi connection", () => {
         thinkingLevelMap: { max: "max" },
       }),
     ).toEqual(["off", "minimal", "low", "medium", "high", "max"]);
+  });
+
+  it("restricts advertised and selectable models to LODY_PI_ALLOWED_PROVIDERS when set", async () => {
+    const previous = process.env.LODY_PI_ALLOWED_PROVIDERS;
+    process.env.LODY_PI_ALLOWED_PROVIDERS = "magpie";
+    const p = peer();
+    p.state.model = { provider: "magpie", id: "vendor/a", name: "Vendor A" };
+    p.setModels((request) =>
+      p.reply(request, {
+        models: [
+          {
+            provider: "magpie",
+            id: "vendor/a",
+            name: "Vendor A",
+            reasoning: true,
+            thinkingLevelMap: {
+              off: null,
+              minimal: null,
+              low: "low",
+              medium: "medium",
+              high: "high",
+              xhigh: "xhigh",
+              max: null,
+            },
+          },
+          {
+            provider: "openai",
+            id: "gpt-5",
+            name: "GPT-5",
+            reasoning: true,
+          },
+          {
+            provider: "anthropic",
+            id: "claude-sonnet",
+            name: "Claude Sonnet",
+            reasoning: false,
+          },
+        ],
+      }),
+    );
+    try {
+      const created = await start(p);
+      const modelOption = created.configOptions?.find(
+        (option) => option.id === "model",
+      );
+      expect(modelOption).toMatchObject({
+        currentValue: "magpie/vendor/a",
+        options: [{ value: "magpie/vendor/a", name: "Vendor A (magpie)" }],
+      });
+      expect(created._meta).toEqual({
+        lody: {
+          modelCapabilities: {
+            version: 1,
+            models: {
+              "magpie/vendor/a": {
+                effortValues: ["low", "medium", "high", "xhigh"],
+              },
+            },
+          },
+        },
+      });
+      await expect(
+        p.client.setSessionConfigOption({
+          sessionId: created.sessionId,
+          configId: "model",
+          value: "openai/gpt-5",
+        }),
+      ).rejects.toThrow(/Pi model is unavailable: openai\/gpt-5/u);
+    } finally {
+      p.close();
+      if (previous === undefined) delete process.env.LODY_PI_ALLOWED_PROVIDERS;
+      else process.env.LODY_PI_ALLOWED_PROVIDERS = previous;
+    }
   });
 
   it("carries standard system prompts through ACP and replaces them on reattachment", async () => {

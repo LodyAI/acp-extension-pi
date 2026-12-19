@@ -37,6 +37,29 @@ export function supportedThinkingLevels(model: ThinkingCapability): string[] {
   });
 }
 
+export const PI_ALLOWED_PROVIDERS_ENV = "LODY_PI_ALLOWED_PROVIDERS";
+
+/** Optional comma-separated provider allowlist; unset keeps all Pi providers. */
+export function parseAllowedProviders(
+  env: NodeJS.ProcessEnv = process.env,
+): ReadonlySet<string> | undefined {
+  const raw = env[PI_ALLOWED_PROVIDERS_ENV];
+  if (!raw) return undefined;
+  const providers = raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return providers.length > 0 ? new Set(providers) : undefined;
+}
+
+export function filterAllowedProviderModels<T extends { provider: string }>(
+  models: readonly T[],
+  allowedProviders: ReadonlySet<string> | undefined,
+): T[] {
+  if (!allowedProviders) return [...models];
+  return models.filter((model) => allowedProviders.has(model.provider));
+}
+
 /** Builds `_meta.lody.modelCapabilities`, keyed by `provider/id`. */
 export function buildModelCapabilitiesMeta(
   models: readonly ModelCapability[],
