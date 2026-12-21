@@ -1,6 +1,6 @@
 # Pi ACP adapter
 
-A Lody-owned ACP adapter for the pinned official Pi CLI (1.9.1).
+A Lody-owned ACP adapter for the pinned official Pi CLI (1.10.0).
 
 ```text
 Lody → ACP Adapter → official Pi CLI --mode rpc
