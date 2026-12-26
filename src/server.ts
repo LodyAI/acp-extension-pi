@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ChildProcess } from "node:child_process";
+import { spawn as spawnProcess, type ChildProcess } from "node:child_process";
 import spawn from "cross-spawn";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -10,6 +10,7 @@ import {
   AgentSideConnection,
   RequestError,
   type Agent,
+  type McpServer,
   type Stream,
 } from "@agentclientprotocol/sdk";
 import {
@@ -19,7 +20,12 @@ import {
   type LodySessionMeta,
 } from "acp-extension-core";
 import { PiStderrDiagnostics } from "./diagnostics.js";
-import { PiRpcConnection, initializeResponse } from "./connection.js";
+import {
+  PiMcpStartupError,
+  PiRpcConnection,
+  initializeResponse,
+  type InitialPiSession,
+} from "./connection.js";
 import { PI_EXTENSIONS_ENV, parsePiLaunchArgs } from "./extensions.js";
 import { resolvePiLaunch } from "./launch.js";
 import { MCP_CONFIG_ENV } from "./mcp.js";
@@ -36,6 +42,36 @@ import {
 import { validateWorkspace, WORKSPACE_CONFIG_ENV } from "./workspace.js";
 
 const SHUTDOWN_GRACE_MS = 1_000;
+
+function forceKillChild(child: ChildProcess): void {
+  if (child.exitCode !== null || child.signalCode !== null || !child.pid)
+    return;
+  if (process.platform === "win32") {
+    const fallbackKill = () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* Already exited. */
+      }
+    };
+    const killer = spawnProcess(
+      join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
+      ["/pid", String(child.pid), "/T", "/F"],
+      { stdio: "ignore", windowsHide: true },
+    );
+    killer.once("error", fallbackKill);
+    killer.once("exit", (code) => {
+      if (code !== 0) fallbackKill();
+    });
+    return;
+  }
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    /* Already exited. */
+  }
+}
 
 function waitForExit(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null)
@@ -142,16 +178,17 @@ export function serve(stream: Stream, piArgs: string[] = []) {
           }
         }
         await waitForExit(child);
-        if (process.platform !== "win32") {
-          try {
-            process.kill(-child.pid, "SIGKILL");
-          } catch {
-            /* Already exited. */
-          }
+        if (child.exitCode === null && child.signalCode === null) {
+          forceKillChild(child);
           await waitForExit(child);
         }
       } finally {
-        rmSync(owned.configDirectory, { recursive: true, force: true });
+        rmSync(owned.configDirectory, {
+          recursive: true,
+          force: true,
+          maxRetries: 3,
+          retryDelay: 50,
+        });
         ownedRuntimes.delete(owned);
       }
     });
@@ -191,17 +228,24 @@ export function serve(stream: Stream, piArgs: string[] = []) {
         );
       return pi;
     };
-    const start = async (workspace: ReturnType<typeof validateWorkspace>) => {
+    const start = async (
+      workspace: ReturnType<typeof validateWorkspace>,
+      mcpServers: McpServer[],
+      initialSession: InitialPiSession,
+    ) => {
       if (closing) throw new Error("ACP connection closed");
       const configDirectory = mkdtempSync(join(tmpdir(), "lody-pi-config-"));
       const configPath = join(configDirectory, "servers.json");
       const workspacePath = join(configDirectory, "workspace.json");
       const permissionPath = join(configDirectory, "permission.json");
-      writeFileSync(configPath, "[]", { mode: 0o600 });
+      writeFileSync(configPath, JSON.stringify(mcpServers), { mode: 0o600 });
       writeFileSync(workspacePath, JSON.stringify(workspace), { mode: 0o600 });
       writePermissionModeFile(permissionPath, DEFAULT_PERMISSION_MODE);
       const { command, args: launchArgs } = resolvePiLaunch([
         ...parsed.args,
+        ...(initialSession.kind === "open"
+          ? ["--session", initialSession.sessionId]
+          : []),
         "--mode",
         "rpc",
         "--no-extensions",
@@ -281,6 +325,7 @@ export function serve(stream: Stream, piArgs: string[] = []) {
           requestPermission: (request) => client.requestPermission(request),
         },
         (error) => diagnostics.decorateError(error),
+        initialSession,
       );
       const owned: OwnedRuntime = { child, pi, configDirectory };
       ownedRuntimes.add(owned);
@@ -293,6 +338,12 @@ export function serve(stream: Stream, piArgs: string[] = []) {
         if (closing) throw new Error("ACP connection closed");
         return owned;
       } catch (error) {
+        if (error instanceof PiMcpStartupError) {
+          diagnostics.stop();
+          await stop(owned);
+          if (closing) throw new Error("ACP connection closed");
+          throw error;
+        }
         // Failure to initialize the native transport/required extension is fatal,
         // even if our cleanup stops Pi before its unexpected exit is observed.
         if (!closing) {
@@ -307,10 +358,12 @@ export function serve(stream: Stream, piArgs: string[] = []) {
     };
     const activate = async <T>(
       workspace: ReturnType<typeof validateWorkspace>,
+      mcpServers: McpServer[],
+      initialSession: InitialPiSession,
       action: (pi: PiRpcConnection) => Promise<T>,
       identity: (result: T) => string,
     ): Promise<T> => {
-      const owned = await start(workspace);
+      const owned = await start(workspace, mcpServers, initialSession);
       try {
         const result = await action(owned.pi);
         sessions.set(identity(result), owned.pi);
@@ -354,6 +407,8 @@ export function serve(stream: Stream, piArgs: string[] = []) {
           const workspace = validateWorkspace(request);
           return activate(
             workspace,
+            request.mcpServers ?? [],
+            { kind: "new" },
             (pi) => pi.newSession(request),
             (result) => result.sessionId,
           );
@@ -367,6 +422,8 @@ export function serve(stream: Stream, piArgs: string[] = []) {
           if (existing) return existing.resumeSession(request);
           return activate(
             workspace,
+            request.mcpServers ?? [],
+            { kind: "open", sessionId: request.sessionId },
             (pi) => pi.resumeSession(request),
             () => request.sessionId,
           );
@@ -380,6 +437,8 @@ export function serve(stream: Stream, piArgs: string[] = []) {
           if (existing) return existing.loadSession(request);
           return activate(
             workspace,
+            request.mcpServers ?? [],
+            { kind: "open", sessionId: request.sessionId },
             (pi) => pi.loadSession(request),
             () => request.sessionId,
           );
@@ -406,6 +465,8 @@ export function serve(stream: Stream, piArgs: string[] = []) {
             );
             return activate(
               workspace,
+              request.mcpServers ?? [],
+              { kind: "open", sessionId },
               async (pi) => ({
                 ...(await pi.resumeSession({ ...request, sessionId })),
                 sessionId,

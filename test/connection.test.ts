@@ -13,7 +13,12 @@ import { join, resolve, normalize } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import type * as acp from "@agentclientprotocol/sdk";
 import { VERSION } from "@earendil-works/pi-coding-agent";
-import { PiRpcConnection, initializeResponse } from "../src/connection.js";
+import {
+  PiMcpStartupError,
+  PiRpcConnection,
+  initializeResponse,
+  type InitialPiSession,
+} from "../src/connection.js";
 import { supportedThinkingLevels } from "../src/model-capabilities.js";
 import {
   LODY_EXTENSION_METHODS,
@@ -60,7 +65,7 @@ const usage = {
 };
 
 /** Synthetic wire peer. Writes never await a running prompt or a question. */
-function peer() {
+function peer(initialSession?: InitialPiSession) {
   let output!: ReadableStreamDefaultController<Uint8Array>;
   const readable = new ReadableStream<Uint8Array>({
     start: (controller) => {
@@ -278,7 +283,12 @@ function peer() {
       onCommands = handler;
     },
     get client() {
-      return (client ??= new PiRpcConnection(stream, host));
+      return (client ??= new PiRpcConnection(
+        stream,
+        host,
+        undefined,
+        initialSession,
+      ));
     },
     stream,
     readable,
@@ -2835,6 +2845,105 @@ describe("native Pi connection", () => {
     expect(p.replies.filter((r) => r.id === "held-perm")).toEqual([
       { type: "extension_ui_response", id: "held-perm", cancelled: true },
     ]);
+    p.close();
+  });
+
+  it("adopts the initial Pi session on cold newSession without sending a redundant new_session RPC", async () => {
+    const p = peer({ kind: "new" });
+    await p.client.initialize({ protocolVersion: 1 });
+    const created = await p.client.newSession({
+      cwd: "/work",
+      mcpServers: [],
+      _meta: {
+        lody: {
+          sessionConfig: {
+            version: 1,
+            configOptionValues: { permission_mode: "full-access" },
+          },
+        },
+      },
+    });
+    expect(created.sessionId).toBe(nativeSession);
+    expect(p.commands.filter((c) => c.type === "new_session")).toHaveLength(0);
+    expect(p.configuredPermissions).toEqual(["full-access"]);
+    // A subsequent activation on the same runtime still replaces the session.
+    await p.client.resumeSession({
+      sessionId: nativeSession,
+      cwd: "/work",
+      mcpServers: [],
+    });
+    expect(p.commands.filter((c) => c.type === "switch_session")).toHaveLength(
+      1,
+    );
+    p.close();
+  });
+
+  it("adopts the initial Pi session on cold resumeSession and loadSession without sending switch_session", async () => {
+    for (const mode of ["resumeSession", "loadSession"] as const) {
+      const p = peer({ kind: "open", sessionId: nativeSession });
+      p.setEntries((request) =>
+        p.reply(request, {
+          leafId: "u1",
+          entries: [
+            {
+              type: "message",
+              id: "u1",
+              parentId: null,
+              message: {
+                role: "user",
+                content: [{ type: "text", text: "restored" }],
+              },
+            },
+          ],
+        }),
+      );
+      await p.client.initialize({ protocolVersion: 1 });
+      await p.client[mode]({
+        sessionId: nativeSession,
+        cwd: "/work",
+        mcpServers: [],
+      });
+      expect(
+        p.commands.filter((c) => c.type === "switch_session"),
+      ).toHaveLength(0);
+      if (mode === "loadSession") {
+        expect(
+          p.updates.some(
+            (n) =>
+              n.update.sessionUpdate === "user_message_chunk" &&
+              n.update.content.type === "text" &&
+              n.update.content.text === "restored",
+          ),
+        ).toBe(true);
+      }
+      // Warm re-activation on the same runtime still sends switch_session.
+      await p.client[mode]({
+        sessionId: nativeSession,
+        cwd: "/work",
+        mcpServers: [],
+      });
+      expect(
+        p.commands.filter((c) => c.type === "switch_session"),
+      ).toHaveLength(1);
+      p.close();
+    }
+  });
+
+  it("throws PiMcpStartupError when MCP initialization fails during startup", async () => {
+    const p = peer({ kind: "new" });
+    p.emit({
+      type: "extension_ui_request",
+      method: "notify",
+      message:
+        "lody-rpc:" +
+        JSON.stringify({
+          type: "lody_mcp_start_failed",
+          message: 'Could not connect to MCP server "offline".',
+        }),
+    });
+    await expect(p.client.initialize({ protocolVersion: 1 })).rejects.toThrow(
+      PiMcpStartupError,
+    );
     p.close();
   });
 });
