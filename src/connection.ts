@@ -253,6 +253,16 @@ type Host = {
   ) => Promise<acp.RequestPermissionResponse>;
 };
 
+export class PiMcpStartupError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PiMcpStartupError";
+  }
+}
+
+export type InitialPiSession =
+  { kind: "new" } | { kind: "open"; sessionId: string };
+
 /** Translates the ACP control contract to the pinned Pi JSONL runtime. */
 export class PiRpcConnection implements AgentConnection {
   private readonly subagentRuns = new Map<string, LodySubagentEmitter>();
@@ -302,6 +312,7 @@ export class PiRpcConnection implements AgentConnection {
     stream: PiStream,
     private readonly host: Host,
     decorateFailure?: (error: Error) => Error,
+    private initialSession?: InitialPiSession,
   ) {
     this.rpc = new PiTransport(
       stream,
@@ -335,9 +346,15 @@ export class PiRpcConnection implements AgentConnection {
     const workspace = validateWorkspace(request);
     return this.configure(async () => {
       this.cwd = workspace.cwd;
+      this.permissionMode = DEFAULT_PERMISSION_MODE;
+      if (this.initialSession?.kind === "new") {
+        this.initialSession = undefined;
+        this.assertReady();
+        return this.prepare(request._meta);
+      }
+      this.initialSession = undefined;
       await this.host.configureWorkspace(workspace);
       await this.host.configurePermission(DEFAULT_PERMISSION_MODE);
-      this.permissionMode = DEFAULT_PERMISSION_MODE;
       await this.host.configureMcp(request.mcpServers ?? []);
       this.steerCommand = "";
       this.mcpStartupError = undefined;
@@ -365,9 +382,21 @@ export class PiRpcConnection implements AgentConnection {
     await validateSessionCwd(request.sessionId, workspace.cwd);
     return this.configure(async () => {
       this.cwd = workspace.cwd;
+      this.permissionMode = DEFAULT_PERMISSION_MODE;
+      if (
+        this.initialSession?.kind === "open" &&
+        this.initialSession.sessionId === request.sessionId
+      ) {
+        this.initialSession = undefined;
+        this.assertReady();
+        const response = await this.prepare(request._meta, replay);
+        if (response.sessionId !== request.sessionId)
+          throw new Error("Pi resumed a different session file");
+        return response;
+      }
+      this.initialSession = undefined;
       await this.host.configureWorkspace(workspace);
       await this.host.configurePermission(DEFAULT_PERMISSION_MODE);
-      this.permissionMode = DEFAULT_PERMISSION_MODE;
       await this.host.configureMcp(request.mcpServers ?? []);
       this.steerCommand = "";
       this.mcpStartupError = undefined;
@@ -941,10 +970,11 @@ export class PiRpcConnection implements AgentConnection {
   }
 
   private assertReady(): void {
-    if (!this.steerCommand)
-      throw new Error(
-        this.mcpStartupError ?? "Required Lody Pi extension did not initialize",
-      );
+    if (!this.steerCommand) {
+      if (this.mcpStartupError)
+        throw new PiMcpStartupError(this.mcpStartupError);
+      throw new Error("Required Lody Pi extension did not initialize");
+    }
   }
 
   private async event(event: Record<string, unknown>): Promise<void> {

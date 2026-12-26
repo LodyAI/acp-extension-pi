@@ -10,10 +10,35 @@ const mocks = vi.hoisted(() => ({
   realProtocol: false,
   runtimes: [] as any[],
   launches: [] as any[],
+  launchArgs: [] as string[][],
+  killerCalls: [] as Array<{
+    command: string;
+    args: string[];
+    options: any;
+    proc: EventEmitter;
+  }>,
+  nextChildPid: undefined as number | undefined,
   validateCwd: vi.fn(),
   fork: vi.fn(),
   initialize: vi.fn(),
+  PiMcpStartupError: class PiMcpStartupError extends Error {
+    constructor(message: string) {
+      super(message);
+      this.name = "PiMcpStartupError";
+    }
+  },
 }));
+vi.mock("node:child_process", async (original) => {
+  const actual = await original<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    spawn: (command: string, args: string[], options: any) => {
+      const proc = new EventEmitter();
+      mocks.killerCalls.push({ command, args, options, proc });
+      return proc as any;
+    },
+  };
+});
 vi.mock("@agentclientprotocol/sdk", async (original) => {
   const actual = await original<typeof import("@agentclientprotocol/sdk")>();
   return {
@@ -36,19 +61,26 @@ vi.mock("@agentclientprotocol/sdk", async (original) => {
 });
 vi.mock("cross-spawn", () => ({
   default: (_command: string, _args: string[], options: any) => {
+    const pid = mocks.nextChildPid;
+    mocks.nextChildPid = undefined;
     const child = Object.assign(new EventEmitter(), {
+      pid,
       stdin: new PassThrough(),
       stdout: new PassThrough(),
       stderr: new PassThrough(),
-      exitCode: null,
-      signalCode: null,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: vi.fn(),
     });
     mocks.launches.push({ options, child });
     return child;
   },
 }));
 vi.mock("../src/launch.js", () => ({
-  resolvePiLaunch: () => ({ command: "pi", args: [] }),
+  resolvePiLaunch: (args: string[]) => {
+    mocks.launchArgs.push(args);
+    return { command: "pi", args };
+  },
 }));
 vi.mock("../src/sessions.js", () => ({
   listPiSessions: vi.fn(),
@@ -57,12 +89,15 @@ vi.mock("../src/sessions.js", () => ({
 }));
 vi.mock("../src/connection.js", () => ({
   initializeResponse: () => ({}),
+  PiMcpStartupError: mocks.PiMcpStartupError,
   PiRpcConnection: class {
     id = `/session-${mocks.runtimes.length}.jsonl`;
     busy = false;
     constructor(
       _stream: any,
       public host: any,
+      _decorate?: any,
+      public initialSession?: any,
     ) {
       mocks.runtimes.push(this);
     }
@@ -116,11 +151,16 @@ beforeEach(() => {
   mocks.realProtocol = false;
   mocks.runtimes.length = 0;
   mocks.launches.length = 0;
+  mocks.launchArgs.length = 0;
+  mocks.killerCalls.length = 0;
+  mocks.nextChildPid = undefined;
   mocks.validateCwd.mockReset().mockResolvedValue(undefined);
   mocks.fork.mockReset().mockResolvedValue("/fork.jsonl");
   mocks.initialize.mockReset().mockResolvedValue({});
 });
 afterEach(async () => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   await Promise.all(running.splice(0).map((server) => server.close()));
   for (const { child } of mocks.launches) {
     child.stderr.unpipe(process.stderr);
@@ -502,5 +542,100 @@ describe("native session runtime ownership", () => {
     });
     await running.pop()!.close();
     expect(existsSync(permissionPath)).toBe(false);
+  });
+
+  it("writes requested MCP servers before spawn and passes --session only for cold opens", async () => {
+    const agent = start();
+    const http = {
+      name: "remote",
+      type: "http" as const,
+      url: "https://mcp.example.com/mcp",
+      headers: [],
+    };
+    await agent.newSession({ cwd: "/main", mcpServers: [http] });
+    expect(
+      JSON.parse(
+        readFileSync(mocks.launches[0].options.env.LODY_PI_MCP_CONFIG, "utf8"),
+      ),
+    ).toEqual([http]);
+    expect(mocks.launchArgs[0]).not.toContain("--session");
+    expect(mocks.runtimes[0].initialSession).toEqual({ kind: "new" });
+
+    await agent.resumeSession!({
+      sessionId: "/cold-resume.jsonl",
+      cwd: "/main",
+      mcpServers: [http],
+    });
+    expect(mocks.launchArgs[1]).toContain("--session");
+    expect(
+      mocks.launchArgs[1][mocks.launchArgs[1].indexOf("--session") + 1],
+    ).toBe("/cold-resume.jsonl");
+    expect(mocks.runtimes[1].initialSession).toEqual({
+      kind: "open",
+      sessionId: "/cold-resume.jsonl",
+    });
+  });
+
+  it("keeps sibling sessions alive when MCP initialization fails during startup", async () => {
+    const previousExitCode = process.exitCode;
+    const agent = start();
+    const source = await agent.newSession({ cwd: "/main", mcpServers: [] });
+    mocks.initialize.mockRejectedValueOnce(
+      new mocks.PiMcpStartupError('Could not connect to MCP server "offline".'),
+    );
+    await expect(
+      agent.newSession({ cwd: "/other", mcpServers: [] }),
+    ).rejects.toThrow('Could not connect to MCP server "offline".');
+    expect(process.exitCode).toBe(previousExitCode);
+    expect(mocks.runtimes[0].close).not.toHaveBeenCalled();
+    expect(mocks.runtimes[1].close).toHaveBeenCalledOnce();
+    await expect(
+      agent.prompt({ sessionId: source.sessionId, prompt: [] }),
+    ).resolves.toEqual({ stopReason: "end_turn" });
+  });
+
+  it("force-kills a hung Windows Pi runtime via system taskkill after the stdin EOF grace expires", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    const agent = start();
+    mocks.nextChildPid = 4242;
+    await agent.newSession({ cwd: "/main", mcpServers: [] });
+    const { child } = mocks.launches[0];
+    let stdinEnded = false;
+    child.stdin.once("finish", () => {
+      stdinEnded = true;
+    });
+    const closing = running.pop()!.close();
+    await vi.advanceTimersByTimeAsync(999);
+    expect(stdinEnded).toBe(true);
+    expect(mocks.killerCalls).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.killerCalls).toHaveLength(1);
+    expect(mocks.killerCalls[0].command).toMatch(
+      /[\\/]System32[\\/]taskkill\.exe$/i,
+    );
+    expect(mocks.killerCalls[0].args).toEqual(["/pid", "4242", "/T", "/F"]);
+    // Non-zero taskkill exit while child is still alive triggers child.kill fallback.
+    mocks.killerCalls[0].proc.emit("exit", 1, null);
+    expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+    child.exitCode = 1;
+    child.emit("exit", 1, null);
+    await closing;
+  });
+
+  it("skips Windows taskkill when the Pi runtime exits within the stdin EOF grace", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    const agent = start();
+    mocks.nextChildPid = 5151;
+    await agent.newSession({ cwd: "/main", mcpServers: [] });
+    const { child } = mocks.launches[0];
+    const closing = running.pop()!.close();
+    await vi.advanceTimersByTimeAsync(200);
+    child.exitCode = 0;
+    child.emit("exit", 0, null);
+    await closing;
+    expect(mocks.killerCalls).toHaveLength(0);
+    expect(child.kill).not.toHaveBeenCalled();
   });
 });
