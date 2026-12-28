@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { registerMcpTools } from "./mcp.js";
 import { registerBuiltinTools } from "./builtin-tools.js";
+import { registerFileChanges } from "./file-changes.js";
 import { registerPermissionGuard } from "./permission.js";
 import { registerSubagents } from "./subagents.js";
 import { readWorkspace, workspaceContext } from "./workspace.js";
@@ -42,6 +43,8 @@ export default async function lodyExtension(pi: ExtensionAPI): Promise<void> {
     );
     return { cancel: true };
   });
+  // After the guard: a person may take minutes to approve the call.
+  registerFileChanges(pi, emit);
   pi.on("session_shutdown", (_event, ctx) => {
     emit(ctx, { type: "lody_not_ready" });
   });

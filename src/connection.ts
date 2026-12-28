@@ -24,6 +24,7 @@ import { validateWorkspace, type Workspace } from "./workspace.js";
 import { validateSessionCwd } from "./sessions.js";
 import { PI_RPC_VERSION } from "./version.js";
 import { QUESTION_PREFIX, questionsSchema } from "./builtin-tools.js";
+import { fileChangeSchema, type FileChange } from "./file-changes.js";
 import { BlockDeltaSequencer, type BlockDelta } from "./block-deltas.js";
 import {
   buildModelCapabilitiesMeta,
@@ -282,6 +283,8 @@ export class PiRpcConnection implements AgentConnection {
     { messageId?: string; sequencer: BlockDeltaSequencer }
   >();
   private readonly blockDeltas = new BlockDeltaSequencer();
+  /** What a finishing edit or write changed, until its result event arrives. */
+  private readonly fileChanges = new Map<string, FileChange>();
   private readonly rpc: PiTransport;
   private sessionId = "";
   private cwd = "";
@@ -1013,6 +1016,13 @@ export class PiRpcConnection implements AgentConnection {
         else response?.resolve(payload.data);
         return;
       }
+      if (payload.type === "lody_file_change") {
+        const change = fileChangeSchema.parse(payload);
+        if (change.taskId && !this.host.subagentEvents) return;
+        // Call ids are only unique within one agent.
+        this.fileChanges.set(`${change.taskId}:${change.toolCallId}`, change);
+        return;
+      }
       if (payload.type === "lody_todos") {
         const entries = planEntries(todosSchema.parse(payload));
         if (!this.sessionId) this.pendingPlan = entries;
@@ -1535,6 +1545,20 @@ export class PiRpcConnection implements AgentConnection {
       tool,
       end ? (tool.isError ? "failed" : "completed") : "in_progress",
     );
+    const changeKey = `${childId}:${tool.toolCallId}`;
+    const change = end ? this.fileChanges.get(changeKey) : undefined;
+    if (change) {
+      this.fileChanges.delete(changeKey);
+      const { path, oldText, newText } = change;
+      notification.content = [
+        ...(notification.content ?? []),
+        { type: "diff", path, oldText, newText },
+      ];
+    } else if (end && !tool.isError && notification.kind === "edit") {
+      // Too large or not text. Lody expects a diff from every finished edit and
+      // discards the whole turn's changes when it cannot work one out.
+      notification.kind = "other";
+    }
     const publish = childId
       ? (update: acp.SessionNotification["update"]) =>
           this.subagents().output(childId, update)

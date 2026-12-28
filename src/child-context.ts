@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerFileChanges } from "./file-changes.js";
 import { registerPermissionGuard } from "./permission.js";
 import { readWorkspace, workspaceContext } from "./workspace.js";
 
@@ -13,4 +14,7 @@ export default function childContext(pi: ExtensionAPI): void {
     ].join("\n\n"),
   }));
   registerPermissionGuard(pi, "child");
+  registerFileChanges(pi, (ctx, event) =>
+    ctx.ui.notify("lody-rpc:" + JSON.stringify(event), "info"),
+  );
 }
