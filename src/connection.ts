@@ -1542,7 +1542,15 @@ export class PiRpcConnection implements AgentConnection {
     await publish(
       start
         ? { ...notification, sessionUpdate: "tool_call" }
-        : { ...notification, sessionUpdate: "tool_call_update" },
+        : {
+            ...notification,
+            // Pi's end event has no arguments, so no command. Omitting the
+            // title keeps the one the call started with.
+            ...(notification.kind === "execute" && !tool.args
+              ? { title: undefined }
+              : {}),
+            sessionUpdate: "tool_call_update",
+          },
     );
   }
 
@@ -1561,20 +1569,22 @@ export class PiRpcConnection implements AgentConnection {
       typeof args.path === "string"
         ? path.resolve(this.cwd, args.path)
         : undefined;
-    const kind: acp.ToolKind =
-      tool.toolName === "bash" || tool.toolName === "powershell"
-        ? "execute"
-        : tool.toolName === "read"
-          ? "read"
-          : ["edit", "write"].includes(tool.toolName)
-            ? "edit"
-            : ["grep", "find", "ls"].includes(tool.toolName)
-              ? "search"
-              : "other";
+    const shell = tool.toolName === "bash" || tool.toolName === "powershell";
+    const command =
+      shell && typeof args.command === "string" ? args.command.trim() : "";
+    const kind: acp.ToolKind = shell
+      ? "execute"
+      : tool.toolName === "read"
+        ? "read"
+        : ["edit", "write"].includes(tool.toolName)
+          ? "edit"
+          : ["grep", "find", "ls"].includes(tool.toolName)
+            ? "search"
+            : "other";
     const content = tool.result?.content ?? tool.partialResult?.content;
     return {
       toolCallId: tool.toolCallId,
-      title: tool.toolName,
+      title: command || tool.toolName,
       kind,
       status,
       ...(tool.args

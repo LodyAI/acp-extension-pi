@@ -1464,6 +1464,47 @@ describe("native Pi connection", () => {
     p.close();
   });
 
+  it("titles a shell call with its command and keeps that title when it ends", async () => {
+    const p = peer();
+    await start(p);
+    const done = p.client.prompt(prompt);
+    await p.promptReceived.promise;
+    const run = (toolCallId: string, args: Record<string, unknown>) => {
+      const tool = { toolCallId, toolName: "bash" };
+      p.emit({ type: "tool_execution_start", ...tool, args });
+      p.emit({
+        type: "tool_execution_update",
+        ...tool,
+        args,
+        partialResult: { content: [] },
+      });
+      p.emit({
+        type: "tool_execution_end",
+        ...tool,
+        isError: false,
+        result: { content: [] },
+      });
+    };
+    run("one", { command: "pnpm test\n" });
+    run("two", { command: " " });
+    p.finish();
+    await done;
+    const titles = p.updates.flatMap(({ update }) =>
+      update.sessionUpdate === "tool_call" ||
+      update.sessionUpdate === "tool_call_update"
+        ? [update.title]
+        : [],
+    );
+    expect(titles).toEqual([
+      "pnpm test",
+      "pnpm test",
+      undefined,
+      "bash",
+      "bash",
+      undefined,
+    ]);
+  });
+
   it.each(["before", "after", "model-error"])(
     "keeps extension diagnostics separate from the result: %s",
     async (phase) => {
