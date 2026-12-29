@@ -35,6 +35,12 @@ export default async function lodyExtension(pi: ExtensionAPI): Promise<void> {
   registerBuiltinTools(pi, emit);
   const subagent = registerSubagents(pi, emit);
   registerPermissionGuard(pi, "parent");
+  pi.on("ui_prompt_start", (_event, ctx) => {
+    emit(ctx, { type: "lody_ui_prompt_start" });
+  });
+  pi.on("ui_prompt_end", (_event, ctx) => {
+    emit(ctx, { type: "lody_ui_prompt_end" });
+  });
   pi.on("session_before_tree", (_event, ctx) => {
     ctx.ui.notify(
       "Native tree navigation is not supported through ACP; the current branch is unchanged.",

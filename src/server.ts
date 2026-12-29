@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AgentSideConnection,
+  CLIENT_METHODS,
   RequestError,
   type Agent,
   type McpServer,
@@ -322,7 +323,14 @@ export function serve(stream: Stream, piArgs: string[] = []) {
               .catch(close);
           },
           question: (request) => client.createElicitation(request),
-          requestPermission: (request) => client.requestPermission(request),
+          requestPermission: (request, options) =>
+            options?.signal
+              ? client.request(
+                  CLIENT_METHODS.session_request_permission,
+                  request,
+                  { cancellationSignal: options.signal },
+                )
+              : client.requestPermission(request),
         },
         (error) => diagnostics.decorateError(error),
         initialSession,

@@ -80,8 +80,11 @@ runtime is still required before this reaches Lody's installed Pi provider.
   tool calls — request ACP `requestPermission` before execution and fail closed on
   denial, cancellation, or disconnect, while built-in read-only tools (`read`, `grep`,
   `find`, `ls`), `todo`, and `questionnaire` continue directly. In `full-access`,
-  tools execute directly without approval prompts. Tool approval does not provide an
-  OS sandbox.
+  tools execute directly without approval prompts. Plain `ctx.ui.confirm(title, message)`
+  dialogs raised by an extension during an active turn also bridge to ACP
+  `requestPermission` with their title and message and cancel the pending ACP request
+  when the dialog's `timeout` or `signal` ends it, while dialogs outside a turn remain
+  cancelled. Tool approval does not provide an OS sandbox.
 - Questionnaire: one or more questions in Lody's existing question card.
 - Todo: list/add/toggle/clear through Lody's existing checklist.
 - Subagent: native Lody task lifecycle, list, output and individual cancellation.

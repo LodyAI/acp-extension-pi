@@ -34,6 +34,7 @@ import {
   PERMISSION_ALLOW_OPTION_ID,
   PERMISSION_MODE_CONFIG_ID,
   PERMISSION_PREFIX,
+  buildAcpConfirmRequest,
   buildAcpPermissionRequest,
   buildPermissionConfigOption,
   permissionModeSchema,
@@ -93,6 +94,7 @@ const uiRequestSchema = z.object({
   method: z.string(),
   title: z.string().optional(),
   message: z.string().optional(),
+  timeout: z.number().optional(),
 });
 const todosSchema = z.object({
   todos: z.array(z.object({ text: z.string(), done: z.boolean() })),
@@ -250,6 +252,7 @@ type Host = {
   ) => Promise<acp.CreateElicitationResponse>;
   requestPermission: (
     request: acp.RequestPermissionRequest,
+    options?: { signal?: AbortSignal },
   ) => Promise<acp.RequestPermissionResponse>;
 };
 
@@ -289,6 +292,10 @@ export class PiRpcConnection implements AgentConnection {
   private configuring = false;
   private permissionMode: PermissionMode = DEFAULT_PERMISSION_MODE;
   private readonly pendingUi = new Map<string, () => Promise<void>>();
+  private readonly pendingConfirm = new Map<
+    string,
+    { dismiss: () => void; abort: () => void; started: boolean }
+  >();
   private readonly controls = new Map<
     string,
     ReturnType<typeof deferred<unknown>>
@@ -320,6 +327,8 @@ export class PiRpcConnection implements AgentConnection {
       (error) => {
         for (const runs of this.subagentRuns.values())
           void runs.disconnect().catch(() => undefined);
+        for (const entry of this.pendingConfirm.values()) entry.abort();
+        this.pendingConfirm.clear();
         this.pendingUi.clear();
         this.active?.reject(error);
         this.active?.settled.reject(error);
@@ -1019,6 +1028,18 @@ export class PiRpcConnection implements AgentConnection {
         else await this.update({ sessionUpdate: "plan", entries });
         return;
       }
+      if (payload.type === "lody_ui_prompt_start") {
+        for (const entry of this.pendingConfirm.values()) entry.started = true;
+        return;
+      }
+      if (payload.type === "lody_ui_prompt_end") {
+        for (const [id, entry] of [...this.pendingConfirm.entries()]) {
+          if (!entry.started) continue;
+          this.pendingConfirm.delete(id);
+          entry.dismiss();
+        }
+        return;
+      }
       if (payload.type === "lody_usage") {
         // Forwarded at the child's assistant message_end.
         if (typeof payload.taskId === "string")
@@ -1212,10 +1233,7 @@ export class PiRpcConnection implements AgentConnection {
       }
       const request = uiRequestSchema.parse(event);
       // Do not block the wire/notification queue on a human response.
-      if (
-        request.method === "confirm" &&
-        request.title?.startsWith(PERMISSION_PREFIX)
-      ) {
+      if (request.method === "confirm") {
         void this.permission(request).catch(() => undefined);
       } else {
         void this.question(request).catch(() => undefined);
@@ -1616,7 +1634,6 @@ export class PiRpcConnection implements AgentConnection {
       });
     if (
       request.method !== "confirm" ||
-      !request.title?.startsWith(PERMISSION_PREFIX) ||
       !run ||
       run.completed ||
       run.cancelled ||
@@ -1624,7 +1641,17 @@ export class PiRpcConnection implements AgentConnection {
       !this.steerCommand
     )
       return cancel();
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const clearTimer = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
     const respond = async (fields: Record<string, unknown>): Promise<void> => {
+      clearTimer();
+      this.pendingConfirm.delete(request.id);
       if (!this.pendingUi.delete(request.id)) return;
       await this.rpc.send({
         type: "extension_ui_response",
@@ -1632,20 +1659,53 @@ export class PiRpcConnection implements AgentConnection {
         ...fields,
       });
     };
-    this.pendingUi.set(request.id, () => respond({ cancelled: true }));
+    const dismiss = () => {
+      clearTimer();
+      abort.abort();
+      void respond({ cancelled: true }).catch(() => undefined);
+    };
+    this.pendingUi.set(request.id, () => {
+      clearTimer();
+      abort.abort();
+      return respond({ cancelled: true });
+    });
+    this.pendingConfirm.set(request.id, {
+      dismiss,
+      abort: () => {
+        clearTimer();
+        abort.abort();
+      },
+      started: false,
+    });
+    if (
+      typeof request.timeout === "number" &&
+      Number.isFinite(request.timeout) &&
+      request.timeout > 0
+    ) {
+      timer = setTimeout(dismiss, request.timeout);
+      timer.unref?.();
+    }
     try {
-      const payload = permissionRequestPayloadSchema.parse(
-        JSON.parse(request.title.slice(PERMISSION_PREFIX.length)),
-      );
-      const response = await this.host.requestPermission(
-        buildAcpPermissionRequest({
-          sessionId: this.sessionId,
-          cwd: this.cwd,
-          payload,
-          includeSubagentRunId: this.host.subagentEvents === true,
-        }),
-      );
+      const permissionRequest = request.title?.startsWith(PERMISSION_PREFIX)
+        ? buildAcpPermissionRequest({
+            sessionId: this.sessionId,
+            cwd: this.cwd,
+            payload: permissionRequestPayloadSchema.parse(
+              JSON.parse(request.title.slice(PERMISSION_PREFIX.length)),
+            ),
+            includeSubagentRunId: this.host.subagentEvents === true,
+          })
+        : buildAcpConfirmRequest({
+            sessionId: this.sessionId,
+            requestId: request.id,
+            title: request.title,
+            message: request.message,
+          });
+      const response = await this.host.requestPermission(permissionRequest, {
+        signal: abort.signal,
+      });
       if (
+        abort.signal.aborted ||
         this.active !== run ||
         run.cancelled ||
         run.completed ||
@@ -1656,6 +1716,9 @@ export class PiRpcConnection implements AgentConnection {
       return respond({ confirmed: true });
     } catch {
       await respond({ cancelled: true });
+    } finally {
+      clearTimer();
+      this.pendingConfirm.delete(request.id);
     }
   }
 

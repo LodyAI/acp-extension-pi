@@ -5,8 +5,11 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_PERMISSION_MODE,
+  PERMISSION_ALLOW_OPTION_ID,
   PERMISSION_CONFIG_ENV,
   PERMISSION_PREFIX,
+  PERMISSION_REJECT_OPTION_ID,
+  buildAcpConfirmRequest,
   readPermissionMode,
   registerPermissionGuard,
   requiresToolPermission,
@@ -215,5 +218,68 @@ describe("permission policy", () => {
       ),
     ).toBeUndefined();
     expect(confirm).toHaveBeenCalledTimes(callsBefore);
+  });
+
+  it("builds a standard ACP permission request for plain extension confirm dialogs", () => {
+    expect(
+      buildAcpConfirmRequest({
+        sessionId: "sess-1",
+        requestId: "req-1",
+        title: "Deploy to production?",
+        message: "This changes production Kubernetes manifests.",
+      }),
+    ).toEqual({
+      sessionId: "sess-1",
+      toolCall: {
+        toolCallId: "confirm:req-1",
+        title: "Deploy to production?",
+        kind: "other",
+        status: "pending",
+      },
+      options: [
+        {
+          optionId: PERMISSION_ALLOW_OPTION_ID,
+          name: "Allow",
+          kind: "allow_once",
+        },
+        {
+          optionId: PERMISSION_REJECT_OPTION_ID,
+          name: "Deny",
+          kind: "reject_once",
+        },
+      ],
+      _meta: {
+        permission: {
+          title: "Deploy to production?",
+          description: "This changes production Kubernetes manifests.",
+        },
+      },
+    });
+
+    const fallback = buildAcpConfirmRequest({
+      sessionId: "sess-1",
+      requestId: "req-2",
+      title: "   ",
+      message: "   ",
+    });
+    expect(fallback.toolCall.title).toBe("Confirm");
+    expect(fallback._meta).toEqual({
+      permission: { title: "Confirm" },
+    });
+
+    const bounded = buildAcpConfirmRequest({
+      sessionId: "sess-1",
+      requestId: "req-3",
+      title: "t".repeat(400),
+      message: "m".repeat(3000),
+    });
+    expect(bounded.toolCall.title).toHaveLength(240);
+    expect(
+      (bounded._meta as { permission: { title: string; description: string } })
+        .permission,
+    ).toEqual({
+      title: "t".repeat(240),
+      description: "m".repeat(2000),
+    });
   });
 });

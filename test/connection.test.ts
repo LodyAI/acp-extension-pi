@@ -10,7 +10,7 @@ import type { PiStream } from "../src/types.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, normalize } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import type * as acp from "@agentclientprotocol/sdk";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import {
@@ -253,6 +253,7 @@ function peer(initialSession?: InitialPiSession) {
     }),
     requestPermission: async (
       _request: acp.RequestPermissionRequest,
+      _options?: { signal?: AbortSignal },
     ): Promise<acp.RequestPermissionResponse> => ({
       outcome: { outcome: "cancelled" },
     }),
@@ -2754,21 +2755,21 @@ describe("native Pi connection", () => {
       cancelled: true,
     });
 
-    // 5. Non-permission confirm -> cancelled without calling requestPermission
+    // 5. Unsupported dialog methods remain cancelled without calling requestPermission
     const countBefore = seen.length;
     p.emit({
       type: "extension_ui_request",
-      id: "other-confirm",
-      method: "confirm",
+      id: "other-dialog",
+      method: "select",
       title: "Arbitrary plugin dialog",
       message: "Continue?",
     });
-    while (!p.replies.some((r) => r.id === "other-confirm")) {
+    while (!p.replies.some((r) => r.id === "other-dialog")) {
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
-    expect(p.replies.find((r) => r.id === "other-confirm")).toEqual({
+    expect(p.replies.find((r) => r.id === "other-dialog")).toEqual({
       type: "extension_ui_response",
-      id: "other-confirm",
+      id: "other-dialog",
       cancelled: true,
     });
     expect(seen).toHaveLength(countBefore);
@@ -2845,6 +2846,376 @@ describe("native Pi connection", () => {
     expect(p.replies.filter((r) => r.id === "held-perm")).toEqual([
       { type: "extension_ui_response", id: "held-perm", cancelled: true },
     ]);
+    p.close();
+  });
+
+  it("bridges plain extension confirm dialogs during a turn with title and message and keeps idle confirms cancelled", async () => {
+    const p = peer();
+    await start(p);
+    const seen: acp.RequestPermissionRequest[] = [];
+    let nextResponse: () => Promise<acp.RequestPermissionResponse> =
+      async () => ({
+        outcome: { outcome: "selected", optionId: PERMISSION_ALLOW_OPTION_ID },
+      });
+    p.host.requestPermission = async (request) => {
+      seen.push(request);
+      return nextResponse();
+    };
+
+    // Outside an active turn, plain confirm stays cancelled without calling requestPermission.
+    p.emit({
+      type: "extension_ui_request",
+      id: "idle-confirm",
+      method: "confirm",
+      title: "Run cleanup?",
+      message: "Removes cached files.",
+    });
+    while (!p.replies.some((r) => r.id === "idle-confirm")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.find((r) => r.id === "idle-confirm")).toEqual({
+      type: "extension_ui_response",
+      id: "idle-confirm",
+      cancelled: true,
+    });
+    expect(seen).toHaveLength(0);
+
+    const done = p.client.prompt(prompt);
+    await p.promptReceived.promise;
+
+    // 1. Allow -> confirmed: true, with title and message preserved.
+    p.emit({
+      type: "extension_ui_request",
+      id: "plain-allow",
+      method: "confirm",
+      title: "Push to main?",
+      message: "Force push rewrites shared history.",
+    });
+    while (!p.replies.some((r) => r.id === "plain-allow")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.find((r) => r.id === "plain-allow")).toEqual({
+      type: "extension_ui_response",
+      id: "plain-allow",
+      confirmed: true,
+    });
+    expect(seen[0]).toEqual({
+      sessionId: nativeSession,
+      toolCall: {
+        toolCallId: "confirm:plain-allow",
+        title: "Push to main?",
+        kind: "other",
+        status: "pending",
+      },
+      options: [
+        {
+          optionId: PERMISSION_ALLOW_OPTION_ID,
+          name: "Allow",
+          kind: "allow_once",
+        },
+        {
+          optionId: PERMISSION_REJECT_OPTION_ID,
+          name: "Deny",
+          kind: "reject_once",
+        },
+      ],
+      _meta: {
+        permission: {
+          title: "Push to main?",
+          description: "Force push rewrites shared history.",
+        },
+      },
+    });
+
+    // 2. Deny -> confirmed: false.
+    nextResponse = async () => ({
+      outcome: { outcome: "selected", optionId: PERMISSION_REJECT_OPTION_ID },
+    });
+    p.emit({
+      type: "extension_ui_request",
+      id: "plain-deny",
+      method: "confirm",
+      title: "Delete table?",
+      message: "Drops production data.",
+    });
+    while (!p.replies.some((r) => r.id === "plain-deny")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.find((r) => r.id === "plain-deny")).toEqual({
+      type: "extension_ui_response",
+      id: "plain-deny",
+      confirmed: false,
+    });
+
+    // 3. ACP cancelled -> confirmed: false.
+    nextResponse = async () => ({ outcome: { outcome: "cancelled" } });
+    p.emit({
+      type: "extension_ui_request",
+      id: "plain-cancelled",
+      method: "confirm",
+      title: "Continue?",
+    });
+    while (!p.replies.some((r) => r.id === "plain-cancelled")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.find((r) => r.id === "plain-cancelled")).toEqual({
+      type: "extension_ui_response",
+      id: "plain-cancelled",
+      confirmed: false,
+    });
+
+    // 4. Host error -> cancelled: true.
+    nextResponse = async () => {
+      throw new Error("disconnected");
+    };
+    p.emit({
+      type: "extension_ui_request",
+      id: "plain-error",
+      method: "confirm",
+      title: "Continue?",
+      message: "Reason",
+    });
+    while (!p.replies.some((r) => r.id === "plain-error")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.find((r) => r.id === "plain-error")).toEqual({
+      type: "extension_ui_response",
+      id: "plain-error",
+      cancelled: true,
+    });
+
+    p.finish();
+    await done;
+
+    // After the turn ends, plain confirm is cancelled again.
+    const countAfterTurn = seen.length;
+    p.emit({
+      type: "extension_ui_request",
+      id: "post-turn-confirm",
+      method: "confirm",
+      title: "Late dialog?",
+      message: "Should be cancelled.",
+    });
+    while (!p.replies.some((r) => r.id === "post-turn-confirm")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.find((r) => r.id === "post-turn-confirm")).toEqual({
+      type: "extension_ui_response",
+      id: "post-turn-confirm",
+      cancelled: true,
+    });
+    expect(seen).toHaveLength(countAfterTurn);
+    p.close();
+  });
+
+  it("cancels a pending plain confirm on session cancel and ignores a late allow", async () => {
+    const p = peer();
+    await start(p);
+    let command!: Record<string, unknown>;
+    p.setAbort((request) => {
+      command = request;
+    });
+    const gate = deferred<acp.RequestPermissionResponse>();
+    const requested = deferred<acp.RequestPermissionRequest>();
+    p.host.requestPermission = (request) => {
+      requested.resolve(request);
+      return gate.promise;
+    };
+    const done = p.client.prompt(prompt);
+    await p.promptReceived.promise;
+    p.emit({
+      type: "extension_ui_request",
+      id: "held-plain",
+      method: "confirm",
+      title: "Run risky command?",
+      message: "Needs explicit approval.",
+    });
+    await requested.promise;
+    const cancelled = p.client.cancel({ sessionId: nativeSession });
+    while (!p.replies.some((r) => r.id === "held-plain")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.filter((r) => r.id === "held-plain")).toEqual([
+      { type: "extension_ui_response", id: "held-plain", cancelled: true },
+    ]);
+    gate.resolve({
+      outcome: { outcome: "selected", optionId: PERMISSION_ALLOW_OPTION_ID },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    p.finish();
+    p.reply(command);
+    await expect(done).resolves.toEqual({ stopReason: "cancelled" });
+    await cancelled;
+    expect(p.replies.filter((r) => r.id === "held-plain")).toEqual([
+      { type: "extension_ui_response", id: "held-plain", cancelled: true },
+    ]);
+    p.close();
+  });
+
+  it("cancels an unanswered plain confirm when the turn settles and ignores a late allow", async () => {
+    const p = peer();
+    await start(p);
+    const gate = deferred<acp.RequestPermissionResponse>();
+    const requested = deferred<acp.RequestPermissionRequest>();
+    p.host.requestPermission = (request) => {
+      requested.resolve(request);
+      return gate.promise;
+    };
+    const done = p.client.prompt(prompt);
+    await p.promptReceived.promise;
+    p.emit({
+      type: "extension_ui_request",
+      id: "aborted-signal-plain",
+      method: "confirm",
+      title: "Continue deploy?",
+      message: "Timed out or aborted by extension signal.",
+    });
+    await requested.promise;
+    p.finish();
+    await expect(done).resolves.toEqual({ stopReason: "end_turn" });
+    expect(p.replies.filter((r) => r.id === "aborted-signal-plain")).toEqual([
+      {
+        type: "extension_ui_response",
+        id: "aborted-signal-plain",
+        cancelled: true,
+      },
+    ]);
+    gate.resolve({
+      outcome: { outcome: "selected", optionId: PERMISSION_ALLOW_OPTION_ID },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(p.replies.filter((r) => r.id === "aborted-signal-plain")).toEqual([
+      {
+        type: "extension_ui_response",
+        id: "aborted-signal-plain",
+        cancelled: true,
+      },
+    ]);
+    p.close();
+  });
+
+  it("cancels the ACP permission request when a plain confirm timeout expires", async () => {
+    vi.useFakeTimers();
+    try {
+      const p = peer();
+      await start(p);
+      const gate = deferred<acp.RequestPermissionResponse>();
+      const requested = deferred<{
+        request: acp.RequestPermissionRequest;
+        signal?: AbortSignal;
+      }>();
+      p.host.requestPermission = (request, options) => {
+        requested.resolve({ request, signal: options?.signal });
+        return gate.promise;
+      };
+      const done = p.client.prompt(prompt);
+      await p.promptReceived.promise;
+      p.emit({
+        type: "extension_ui_request",
+        id: "timed-plain",
+        method: "confirm",
+        title: "Deploy?",
+        message: "Times out after 5s.",
+        timeout: 5_000,
+      });
+      const { signal } = await requested.promise;
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(signal?.aborted).toBe(true);
+      expect(p.replies.filter((r) => r.id === "timed-plain")).toEqual([
+        { type: "extension_ui_response", id: "timed-plain", cancelled: true },
+      ]);
+      gate.resolve({
+        outcome: { outcome: "selected", optionId: PERMISSION_ALLOW_OPTION_ID },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(p.replies.filter((r) => r.id === "timed-plain")).toEqual([
+        { type: "extension_ui_response", id: "timed-plain", cancelled: true },
+      ]);
+      p.finish();
+      await expect(done).resolves.toEqual({ stopReason: "end_turn" });
+      p.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels the ACP permission request when Pi signals ui_prompt_end without cancelling a newer prompt", async () => {
+    const p = peer();
+    await start(p);
+    const signals = new Map<string, AbortSignal | undefined>();
+    const gates = new Map<
+      string,
+      ReturnType<typeof deferred<acp.RequestPermissionResponse>>
+    >();
+    const requested = new Map<string, ReturnType<typeof deferred<void>>>();
+    p.host.requestPermission = (request, options) => {
+      const id = request.toolCall.toolCallId;
+      signals.set(id, options?.signal);
+      const gate = deferred<acp.RequestPermissionResponse>();
+      gates.set(id, gate);
+      requested.get(id)?.resolve();
+      return gate.promise;
+    };
+    const done = p.client.prompt(prompt);
+    await p.promptReceived.promise;
+
+    // 1. Prompt A starts, its extension signal aborts -> ui_prompt_end cancels A.
+    requested.set("confirm:sig-a", deferred<void>());
+    p.emit({
+      type: "extension_ui_request",
+      id: "sig-a",
+      method: "confirm",
+      title: "First confirm",
+      message: "Aborted by signal",
+    });
+    await requested.get("confirm:sig-a")!.promise;
+    p.emit({
+      type: "extension_ui_request",
+      method: "notify",
+      message: "lody-rpc:" + JSON.stringify({ type: "lody_ui_prompt_start" }),
+    });
+    // Prompt B opens right before A's ui_prompt_end microtask arrives.
+    requested.set("confirm:sig-b", deferred<void>());
+    p.emit({
+      type: "extension_ui_request",
+      id: "sig-b",
+      method: "confirm",
+      title: "Second confirm",
+      message: "Still waiting",
+    });
+    await requested.get("confirm:sig-b")!.promise;
+    p.emit({
+      type: "extension_ui_request",
+      method: "notify",
+      message: "lody-rpc:" + JSON.stringify({ type: "lody_ui_prompt_end" }),
+    });
+    while (!p.replies.some((r) => r.id === "sig-a")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(signals.get("confirm:sig-a")?.aborted).toBe(true);
+    expect(signals.get("confirm:sig-b")?.aborted).toBe(false);
+    expect(p.replies.some((r) => r.id === "sig-b")).toBe(false);
+
+    // 2. Prompt B receives its own start, then user allows B.
+    p.emit({
+      type: "extension_ui_request",
+      method: "notify",
+      message: "lody-rpc:" + JSON.stringify({ type: "lody_ui_prompt_start" }),
+    });
+    gates.get("confirm:sig-b")!.resolve({
+      outcome: { outcome: "selected", optionId: PERMISSION_ALLOW_OPTION_ID },
+    });
+    while (!p.replies.some((r) => r.id === "sig-b")) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(p.replies.find((r) => r.id === "sig-b")).toEqual({
+      type: "extension_ui_response",
+      id: "sig-b",
+      confirmed: true,
+    });
+    p.finish();
+    await expect(done).resolves.toEqual({ stopReason: "end_turn" });
     p.close();
   });
 
