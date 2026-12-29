@@ -105,6 +105,7 @@ async function runSubagent(
             provider: "bulk",
             id: `m${i}`,
           })),
+          { provider: "deep", id: "thinker", reasoning: true },
         ],
       },
       cwd: directory,
@@ -159,6 +160,35 @@ describe("registerSubagents", () => {
         event: "started",
         task: expect.objectContaining({ modelId: "other/vendor/large" }),
       }),
+    );
+  });
+
+  it("runs the child at an explicitly selected thinking level", async () => {
+    const input = { task: "review", description: "test" };
+    const thinkingArg = ({ argv }: { argv: string[] }) =>
+      argv[argv.indexOf("--thinking") + 1];
+    expect(
+      thinkingArg(
+        await runSubagent({
+          ...input,
+          model: "deep/thinker",
+          thinking: "high",
+        }),
+      ),
+    ).toBe("high");
+    // Without it, the parent's own level.
+    expect(thinkingArg(await runSubagent(input))).toBe("medium");
+  });
+
+  it("rejects a thinking level the model lacks before launching a child", async () => {
+    const input = { task: "review", description: "test" };
+    await expect(
+      runSubagent({ ...input, model: "deep/thinker", thinking: "max" }),
+    ).rejects.toThrow(
+      'Thinking level "max" is not available for deep/thinker. Available: off, minimal, low, medium, high',
+    );
+    await expect(runSubagent({ ...input, thinking: "high" })).rejects.toThrow(
+      "Available: off",
     );
   });
 

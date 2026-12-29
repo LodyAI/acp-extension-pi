@@ -11,6 +11,7 @@ import type { LodySubagentTask, LodyTaskMeta } from "acp-extension-core";
 import { z } from "zod";
 import { PI_EXTENSIONS_ENV } from "./extensions.js";
 import { resolvePiLaunch } from "./launch.js";
+import { supportedThinkingLevels } from "./model-capabilities.js";
 import {
   PERMISSION_PREFIX,
   formatPermissionMessage,
@@ -58,6 +59,11 @@ export function registerSubagents(
           description:
             "Optional provider/model-id of an available Pi model. Omit to use the current model.",
         },
+        thinking: {
+          type: "string",
+          description:
+            "Optional thinking level that the model supports, such as low, medium or high. Omit to use the current level.",
+        },
       },
       required: ["task", "description"],
     } as ToolDefinition["parameters"],
@@ -67,6 +73,7 @@ export function registerSubagents(
           task: z.string().min(1),
           description: z.string().min(1),
           model: z.string().min(1).optional(),
+          thinking: z.string().min(1).optional(),
         })
         .parse(input);
       if (signal?.aborted) throw new Error("Subagent cancelled before launch");
@@ -74,6 +81,9 @@ export function registerSubagents(
         ? resolveModel(ctx, args.model)
         : ctx.model && `${ctx.model.provider}/${ctx.model.id}`;
       if (!model) throw new Error("Select a model before starting a subagent");
+      const thinking = args.thinking
+        ? resolveThinking(ctx, model, args.thinking)
+        : pi.getThinkingLevel();
       const id = randomUUID();
       const extensions: string[] = JSON.parse(
         process.env[PI_EXTENSIONS_ENV] ?? "[]",
@@ -89,7 +99,7 @@ export function registerSubagents(
         "--model",
         model,
         "--thinking",
-        pi.getThinkingLevel(),
+        thinking,
         "-e",
         fileURLToPath(new URL("./child-context.js", import.meta.url)),
       ]);
@@ -509,6 +519,22 @@ function resolveModel(ctx: ExtensionContext, requested: string): string {
     : `Available providers: ${list([...new Set(available.map((model) => model.provider))])}`;
   throw new Error(
     `Model "${requested}" is not an available provider/model-id. ${hint}`,
+  );
+}
+
+/** Pi would silently clamp an unsupported level; the caller asked for this one. */
+function resolveThinking(
+  ctx: ExtensionContext,
+  model: string,
+  requested: string,
+): string {
+  const found = ctx.modelRegistry
+    .getAvailable()
+    .find(({ provider, id }) => `${provider}/${id}` === model);
+  const levels = found ? supportedThinkingLevels(found) : [];
+  if (levels.includes(requested)) return requested;
+  throw new Error(
+    `Thinking level "${requested}" is not available for ${model}. Available: ${list(levels)}`,
   );
 }
 
