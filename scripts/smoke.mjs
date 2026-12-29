@@ -1915,24 +1915,41 @@ async function exercise(mode) {
 }
 try {
   const mcpProbe = await start();
-  await assert.rejects(
-    mcpProbe.client.newSession({
-      cwd: root,
-      mcpServers: [
-        {
-          name: "offline",
-          command: join(root, "private-fixture-command"),
-          args: [],
-          env: [],
-        },
-      ],
-    }),
-    (error) => {
-      const details = error.data?.details ?? "";
-      assert.match(details, /Could not connect to MCP server "offline"/);
-      assert.doesNotMatch(details, /private-fixture-command/);
-      return true;
-    },
+  const updatesBefore = updates.length;
+  const degraded = await mcpProbe.client.newSession({
+    cwd: root,
+    mcpServers: [
+      {
+        name: "offline",
+        command: join(root, "private-fixture-command"),
+        args: [],
+        env: [],
+      },
+      {
+        name: "fixture",
+        command: process.execPath,
+        args: [
+          fileURLToPath(new URL("../test/fixtures/mcp.mjs", import.meta.url)),
+        ],
+        env: [{ name: "MCP_FIXTURE_TAG", value: "v1" }],
+      },
+    ],
+  });
+  assert.ok(degraded.sessionId);
+  const mcpWarning = updates
+    .slice(updatesBefore)
+    .find(
+      (update) =>
+        update.sessionUpdate === "session_info_update" &&
+        update._meta?.lody?.notice?.level === "warning" &&
+        /Could not connect to MCP server "offline"/.test(
+          update._meta.lody.notice.message ?? "",
+        ),
+    );
+  assert.ok(mcpWarning, "expected visible warning notice for offline server");
+  assert.doesNotMatch(
+    mcpWarning._meta.lody.notice.message,
+    /private-fixture-command/,
   );
   await mcpProbe.close();
   for (const mode of [false, true]) await exercise(mode);

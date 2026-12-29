@@ -14,7 +14,6 @@ import { afterAll, describe, expect, it } from "vitest";
 import type * as acp from "@agentclientprotocol/sdk";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import {
-  PiMcpStartupError,
   PiRpcConnection,
   initializeResponse,
   type InitialPiSession,
@@ -2929,21 +2928,61 @@ describe("native Pi connection", () => {
     }
   });
 
-  it("throws PiMcpStartupError when MCP initialization fails during startup", async () => {
-    const p = peer({ kind: "new" });
-    p.emit({
+  it("surfaces skipped MCP server warnings as visible session notices on new, resume, and load", async () => {
+    const warning =
+      'Could not connect to MCP server "offline". Skipped for this session; check the server configuration or deselect it.';
+    // 1. Cold newSession: warnings emitted before sessionId is assigned flush during prepare().
+    const cold = peer({ kind: "new" });
+    cold.emit({
       type: "extension_ui_request",
       method: "notify",
       message:
         "lody-rpc:" +
-        JSON.stringify({
-          type: "lody_mcp_start_failed",
-          message: 'Could not connect to MCP server "offline".',
-        }),
+        JSON.stringify({ type: "lody_mcp_warnings", warnings: [warning] }),
     });
-    await expect(p.client.initialize({ protocolVersion: 1 })).rejects.toThrow(
-      PiMcpStartupError,
-    );
-    p.close();
+    await cold.client.initialize({ protocolVersion: 1 });
+    await cold.client.newSession({ cwd: "/work", mcpServers: [] });
+    expect(cold.updates).toContainEqual({
+      sessionId: nativeSession,
+      update: {
+        sessionUpdate: "session_info_update",
+        _meta: {
+          lody: {
+            notice: { level: "warning", message: warning, source: "pi" },
+          },
+        },
+      },
+    });
+    cold.close();
+
+    // 2. Cold resumeSession and loadSession flush warnings as well.
+    for (const mode of ["resumeSession", "loadSession"] as const) {
+      const reopened = peer({ kind: "open", sessionId: nativeSession });
+      reopened.emit({
+        type: "extension_ui_request",
+        method: "notify",
+        message:
+          "lody-rpc:" +
+          JSON.stringify({ type: "lody_mcp_warnings", warnings: [warning] }),
+      });
+      await reopened.client.initialize({ protocolVersion: 1 });
+      await reopened.client[mode]({
+        sessionId: nativeSession,
+        cwd: "/work",
+        mcpServers: [],
+      });
+      expect(reopened.updates).toContainEqual({
+        sessionId: nativeSession,
+        update: {
+          sessionUpdate: "session_info_update",
+          _meta: {
+            lody: {
+              notice: { level: "warning", message: warning, source: "pi" },
+            },
+          },
+        },
+      });
+      reopened.close();
+    }
   });
 });

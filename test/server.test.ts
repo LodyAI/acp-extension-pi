@@ -21,12 +21,6 @@ const mocks = vi.hoisted(() => ({
   validateCwd: vi.fn(),
   fork: vi.fn(),
   initialize: vi.fn(),
-  PiMcpStartupError: class PiMcpStartupError extends Error {
-    constructor(message: string) {
-      super(message);
-      this.name = "PiMcpStartupError";
-    }
-  },
 }));
 vi.mock("node:child_process", async (original) => {
   const actual = await original<typeof import("node:child_process")>();
@@ -89,7 +83,6 @@ vi.mock("../src/sessions.js", () => ({
 }));
 vi.mock("../src/connection.js", () => ({
   initializeResponse: () => ({}),
-  PiMcpStartupError: mocks.PiMcpStartupError,
   PiRpcConnection: class {
     id = `/session-${mocks.runtimes.length}.jsonl`;
     busy = false;
@@ -574,24 +567,6 @@ describe("native session runtime ownership", () => {
       kind: "open",
       sessionId: "/cold-resume.jsonl",
     });
-  });
-
-  it("keeps sibling sessions alive when MCP initialization fails during startup", async () => {
-    const previousExitCode = process.exitCode;
-    const agent = start();
-    const source = await agent.newSession({ cwd: "/main", mcpServers: [] });
-    mocks.initialize.mockRejectedValueOnce(
-      new mocks.PiMcpStartupError('Could not connect to MCP server "offline".'),
-    );
-    await expect(
-      agent.newSession({ cwd: "/other", mcpServers: [] }),
-    ).rejects.toThrow('Could not connect to MCP server "offline".');
-    expect(process.exitCode).toBe(previousExitCode);
-    expect(mocks.runtimes[0].close).not.toHaveBeenCalled();
-    expect(mocks.runtimes[1].close).toHaveBeenCalledOnce();
-    await expect(
-      agent.prompt({ sessionId: source.sessionId, prompt: [] }),
-    ).resolves.toEqual({ stopReason: "end_turn" });
   });
 
   it("force-kills a hung Windows Pi runtime via system taskkill after the stdin EOF grace expires", async () => {

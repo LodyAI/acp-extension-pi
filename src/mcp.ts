@@ -47,9 +47,7 @@ function createTransport(server: SelectedServer) {
 }
 
 /** Loaded in Pi: native tools own calls and cancellation; the SDK owns transport. */
-export async function registerMcpTools(
-  pi: ExtensionAPI,
-): Promise<string | undefined> {
+export async function registerMcpTools(pi: ExtensionAPI): Promise<string[]> {
   const configPath = process.env[MCP_CONFIG_ENV];
   if (!configPath) throw new Error("Missing Lody Pi runtime configuration");
   const servers = JSON.parse(
@@ -57,6 +55,7 @@ export async function registerMcpTools(
   ) as SelectedServer[];
   const clients: Client[] = [];
   const tools = new Set<string>();
+  const warnings: string[] = [];
   const close = async () => {
     await Promise.allSettled(clients.map((client) => client.close()));
   };
@@ -90,84 +89,134 @@ export async function registerMcpTools(
     )
       return { isError: true };
   });
-  for (const server of servers) {
-    const label = JSON.stringify(server.name.slice(0, 128));
-    let failure = `Could not connect to MCP server ${label}`;
-    try {
+  // Connect and paginate tool lists in parallel so slow or unreachable servers
+  // do not compound startup latency, then register tools in config order.
+  const discovered = await Promise.all(
+    servers.map(async (server) => {
+      const label = JSON.stringify(server.name.slice(0, 128));
+      let failure = `Could not connect to MCP server ${label}`;
       const client = new Client({ name: "lody-pi", version: "0.1.0" });
-      clients.push(client);
-      const transport = createTransport(server);
-      await client.connect(transport, { timeout: 30_000 });
-      let cursor: string | undefined;
-      do {
-        failure = `Could not list tools from MCP server ${label}`;
-        const page = await client.listTools({ cursor });
-        failure = `Could not register tools from MCP server ${label}`;
-        for (const tool of page.tools) {
-          const name = `mcp_${server.name}_${tool.name}`.replace(
-            /[^a-zA-Z0-9_-]/g,
-            "_",
-          );
-          if (name.length > 64 || tools.has(name)) {
-            failure +=
-              ": normalized tool names must be unique and at most 64 characters";
-            throw new Error(failure);
-          }
-          tools.add(name);
-          pi.registerTool({
-            name,
-            label: `${server.name}: ${tool.name}`,
-            description: tool.description ?? tool.name,
-            parameters: tool.inputSchema as ToolDefinition["parameters"],
-            outputSchema,
-            async execute(_id, args, signal) {
-              // The SDK validates this schema but types the result as a compatibility union.
-              const result = (await client.callTool(
-                {
-                  name: tool.name,
-                  arguments: args as Record<string, unknown>,
-                },
-                CallToolResultSchema,
-                { signal },
-              )) as CallToolResult;
-              const content = result.content.map((block) => {
-                if (block.type !== "text" && block.type !== "image")
-                  throw new Error(
-                    `Unsupported MCP content type: ${block.type}. Pi V1 supports text and images only.`,
-                  );
-                return block;
-              });
-              if (result.structuredContent)
-                content.push({
-                  type: "text",
-                  text: JSON.stringify(result.structuredContent),
-                });
-              return {
-                content,
-                details: { isError: result.isError === true },
-                // Codemode receives structuredContent for tools with an output
-                // schema; keep the MCP blocks so scripts can call image().
-                structuredContent: z.json().parse({
-                  content: result.content,
-                  ...(result.structuredContent
-                    ? { structuredContent: result.structuredContent }
-                    : {}),
-                  isError: result.isError === true,
-                }),
-              };
-            },
-          });
+      try {
+        const transport = createTransport(server);
+        await client.connect(transport, { timeout: 30_000 });
+        const listed: Awaited<ReturnType<Client["listTools"]>>["tools"] = [];
+        let cursor: string | undefined;
+        do {
+          failure = `Could not list tools from MCP server ${label}`;
+          const page = await client.listTools({ cursor });
+          listed.push(...page.tools);
+          cursor = page.nextCursor;
+        } while (cursor);
+        return { ok: true as const, server, label, client, listed };
+      } catch (error) {
+        await client.close().catch(() => undefined);
+        // SDK errors can contain credentials, commands and endpoint URLs.
+        if (
+          error instanceof McpError &&
+          error.code === ErrorCode.RequestTimeout
+        )
+          failure += " (request timed out)";
+        return {
+          ok: false as const,
+          label,
+          warning:
+            failure +
+            ". Skipped for this session; check the server configuration or deselect it.",
+        };
+      }
+    }),
+  );
+  const skipped: string[] = [];
+  for (const result of discovered) {
+    if (!result.ok) {
+      warnings.push(result.warning);
+      skipped.push(result.label);
+      continue;
+    }
+    const { server, label, client, listed } = result;
+    let failure = `Could not register tools from MCP server ${label}`;
+    try {
+      // Validate every tool name before registering, so a conflict never leaves
+      // partial tools or pollutes tool names for sibling servers.
+      const pending: Array<{
+        name: string;
+        tool: (typeof listed)[number];
+      }> = [];
+      const pendingNames = new Set<string>();
+      for (const tool of listed) {
+        const name = `mcp_${server.name}_${tool.name}`.replace(
+          /[^a-zA-Z0-9_-]/g,
+          "_",
+        );
+        if (name.length > 64 || tools.has(name) || pendingNames.has(name)) {
+          failure +=
+            ": normalized tool names must be unique and at most 64 characters";
+          throw new Error(failure);
         }
-        cursor = page.nextCursor;
-      } while (cursor);
-    } catch (error) {
-      await close();
-      // SDK errors can contain credentials, commands and endpoint URLs.
-      if (error instanceof McpError && error.code === ErrorCode.RequestTimeout)
-        failure += " (request timed out)";
-      return (
-        failure + ". Check the server configuration or deselect it and retry."
+        pendingNames.add(name);
+        pending.push({ name, tool });
+      }
+      for (const { name, tool } of pending) {
+        tools.add(name);
+        pi.registerTool({
+          name,
+          label: `${server.name}: ${tool.name}`,
+          description: tool.description ?? tool.name,
+          parameters: tool.inputSchema as ToolDefinition["parameters"],
+          outputSchema,
+          async execute(_id, args, signal) {
+            // The SDK validates this schema but types the result as a compatibility union.
+            const result = (await client.callTool(
+              {
+                name: tool.name,
+                arguments: args as Record<string, unknown>,
+              },
+              CallToolResultSchema,
+              { signal },
+            )) as CallToolResult;
+            const content = result.content.map((block) => {
+              if (block.type !== "text" && block.type !== "image")
+                throw new Error(
+                  `Unsupported MCP content type: ${block.type}. Pi V1 supports text and images only.`,
+                );
+              return block;
+            });
+            if (result.structuredContent)
+              content.push({
+                type: "text",
+                text: JSON.stringify(result.structuredContent),
+              });
+            return {
+              content,
+              details: { isError: result.isError === true },
+              // Codemode receives structuredContent for tools with an output
+              // schema; keep the MCP blocks so scripts can call image().
+              structuredContent: z.json().parse({
+                content: result.content,
+                ...(result.structuredContent
+                  ? { structuredContent: result.structuredContent }
+                  : {}),
+                isError: result.isError === true,
+              }),
+            };
+          },
+        });
+      }
+      clients.push(client);
+    } catch {
+      await client.close().catch(() => undefined);
+      warnings.push(
+        failure +
+          ". Skipped for this session; check the server configuration or deselect it.",
       );
+      skipped.push(label);
     }
   }
+  if (skipped.length > 0) {
+    const notice = `Unavailable MCP servers in this session: ${skipped.join(", ")}. Their tools were skipped during startup.`;
+    pi.on("before_agent_start", (event) => ({
+      systemPrompt: `${event.systemPrompt}\n\n${notice}`,
+    }));
+  }
+  return warnings;
 }

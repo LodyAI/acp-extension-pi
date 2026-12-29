@@ -117,9 +117,11 @@ sessions are outside the recovery/fork contract.
 
 Implementation and validation: [additional directories note](.agents/notes/implemented/feature/2026-10-18-additional-directories.md).
 
-If a selected MCP server prevents a session from opening, the ACP error names
-the server and identifies the failed step (connection, tool listing or tool
-registration). Check the server configuration or deselect it and retry.
+Selected MCP servers connect in parallel. If a server fails to connect, list
+tools, or register tools, it is skipped without refusing the session: working
+servers remain active, a session warning names the skipped server and failed
+step without leaking configuration secrets or paths, and the skipped server
+names are noted in the model's system prompt for the session.
 
 MCP audio, resource links and embedded resources are unsupported: a result containing
 any of these fails explicitly, including mixed results. Structured JSON output is
