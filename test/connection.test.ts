@@ -76,6 +76,7 @@ function peer() {
     sessionFile: nativeSession,
     model,
     thinkingLevel: "off",
+    isStreaming: false,
   };
   const emit = (value: unknown) =>
     output.enqueue(new TextEncoder().encode(JSON.stringify(value) + "\n"));
@@ -434,9 +435,22 @@ describe("native Pi connection", () => {
 
   it("completes handled input without a model event and admits the next prompt", async () => {
     const p = peer();
+    p.setCommands((request) =>
+      p.reply(request, {
+        commands: [{ name: "handled", source: "extension" }],
+      }),
+    );
     await start(p);
+    p.state.isStreaming = true;
     p.setPrompt((request) => p.reply(request, { disposition: "handled" }));
-    expect(await p.client.prompt(prompt)).toEqual({ stopReason: "end_turn" });
+    expect(
+      await p.client.prompt({
+        sessionId: nativeSession,
+        prompt: [{ type: "text", text: "/handled now" }],
+      }),
+    ).toEqual({ stopReason: "end_turn" });
+    p.state.isStreaming = false;
+    p.finish();
     p.setPrompt((request) => {
       p.reply(request, { disposition: "started" });
       p.emit({ type: "agent_start" });
@@ -1555,6 +1569,53 @@ describe("native Pi connection", () => {
       stopReason: "end_turn",
     });
     p.close();
+  });
+
+  it("delivers a completion once after consecutive extension-started Pi runs settle", async () => {
+    const p = peer();
+    await start(p);
+    p.state.isStreaming = true;
+    p.emit({ type: "agent_start" });
+    p.setState((first) => {
+      // A second native run starts before the first get_state response.
+      p.finish();
+      p.emit({ type: "agent_start" });
+      p.reply(first, p.state);
+      p.setState((next) => {
+        p.reply(next, p.state);
+        if (!p.state.isStreaming) return;
+        p.emit(text("previous output"));
+        p.emit(lodyEvent({ type: "lody_turn_boundary", turnId: "previous" }));
+        p.state.isStreaming = false;
+        p.finish();
+      });
+    });
+    p.setPrompt((request) => {
+      if (p.state.isStreaming)
+        return p.reply(request, undefined, "Agent is already processing");
+      p.reply(request);
+      p.emit({ type: "agent_start" });
+      p.emit(text("receipt processed"));
+      p.finish();
+    });
+    const result = "/work/result.txt is ready";
+    const receipt = p.client.prompt({
+      sessionId: nativeSession,
+      prompt: [{ type: "text", text: result }],
+    });
+    try {
+      await expect(receipt).resolves.toEqual({ stopReason: "end_turn" });
+      expect(
+        p.commands.filter((c) => c.type === "prompt").map((c) => c.message),
+      ).toEqual([result]);
+      expect(
+        p.updates.filter(
+          ({ update }) => update.sessionUpdate === "agent_message_chunk",
+        ),
+      ).toMatchObject([{ update: { content: { text: "receipt processed" } } }]);
+    } finally {
+      p.close();
+    }
   });
 
   it("clears queues before abort and rejects concurrent prompts", async () => {
