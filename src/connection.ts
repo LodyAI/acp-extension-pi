@@ -9,6 +9,7 @@ import {
   LodySubagentEmitter,
   LODY_SUBAGENT_EVENT_METHOD,
   type LodyActivityMeta,
+  type LodyElicitationMeta,
   type SessionUsageUpdate,
 } from "acp-extension-core";
 import type { AgentConnection, PiStream } from "./types.js";
@@ -1718,7 +1719,12 @@ export class PiRpcConnection implements AgentConnection {
           properties[`${key}_custom`] = {
             type: "string",
             _meta: {
-              lody: { elicitation: { version: 1, customAnswerFor: key } },
+              lody: {
+                elicitation: {
+                  version: 1,
+                  customAnswerFor: key,
+                } satisfies LodyElicitationMeta,
+              },
             },
           };
       }
@@ -1733,7 +1739,7 @@ export class PiRpcConnection implements AgentConnection {
         requestedSchema: { type: "object", properties },
         _meta: {
           lody: {
-            elicitation: { version: 1, autoResolveAfterSeconds: null },
+            elicitation: { version: 1 } satisfies LodyElicitationMeta,
           },
         },
       });
