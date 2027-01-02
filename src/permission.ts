@@ -49,6 +49,8 @@ const CHILD_DIRECT_TOOLS = new Set(["read", "grep", "find", "ls", "codemode"]);
 
 const MAX_INPUT_STRING_CHARS = 4096;
 const MAX_INPUT_KEYS = 32;
+const MAX_CONFIRM_TITLE_CHARS = 240;
+const MAX_CONFIRM_DESCRIPTION_CHARS = 2000;
 
 export function buildPermissionConfigOption(
   currentValue: PermissionMode,
@@ -276,6 +278,48 @@ export function buildAcpPermissionRequest(args: {
       },
     ],
     ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
+  };
+}
+
+export function buildAcpConfirmRequest(args: {
+  sessionId: string;
+  requestId: string;
+  title?: string;
+  message?: string;
+}): acp.RequestPermissionRequest {
+  const title = (args.title?.trim() || "Confirm").slice(
+    0,
+    MAX_CONFIRM_TITLE_CHARS,
+  );
+  const description = args.message
+    ?.trim()
+    .slice(0, MAX_CONFIRM_DESCRIPTION_CHARS);
+  return {
+    sessionId: args.sessionId,
+    toolCall: {
+      toolCallId: `confirm:${args.requestId}`,
+      title,
+      kind: "other",
+      status: "pending",
+    },
+    options: [
+      {
+        optionId: PERMISSION_ALLOW_OPTION_ID,
+        name: "Allow",
+        kind: "allow_once",
+      },
+      {
+        optionId: PERMISSION_REJECT_OPTION_ID,
+        name: "Deny",
+        kind: "reject_once",
+      },
+    ],
+    _meta: {
+      permission: {
+        title,
+        ...(description ? { description } : {}),
+      },
+    },
   };
 }
 
