@@ -45,13 +45,7 @@ export default async function lodyExtension(pi: ExtensionAPI): Promise<void> {
   pi.on("session_shutdown", (_event, ctx) => {
     emit(ctx, { type: "lody_not_ready" });
   });
-  const failure = await registerMcpTools(pi);
-  if (failure) {
-    pi.on("session_start", (_event, ctx) => {
-      emit(ctx, { type: "lody_mcp_start_failed", message: failure });
-    });
-    return;
-  }
+  const mcpWarnings = await registerMcpTools(pi);
   pi.on("session_start", (_event, ctx) => {
     emit(ctx, {
       type: "lody_steer_ready",
@@ -59,6 +53,9 @@ export default async function lodyExtension(pi: ExtensionAPI): Promise<void> {
       command,
       sessionFile: ctx.sessionManager.getSessionFile(),
     });
+    if (mcpWarnings.length > 0) {
+      emit(ctx, { type: "lody_mcp_warnings", warnings: mcpWarnings });
+    }
   });
   pi.on("agent_settled", (_event, ctx) => {
     const turnId = ctx.sessionManager.getLeafId();

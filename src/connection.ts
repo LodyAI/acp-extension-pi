@@ -254,13 +254,6 @@ type Host = {
   ) => Promise<acp.RequestPermissionResponse>;
 };
 
-export class PiMcpStartupError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "PiMcpStartupError";
-  }
-}
-
 export type InitialPiSession =
   { kind: "new" } | { kind: "open"; sessionId: string };
 
@@ -295,6 +288,7 @@ export class PiRpcConnection implements AgentConnection {
     ReturnType<typeof deferred<unknown>>
   >();
   private pendingPlan?: acp.PlanEntry[];
+  private pendingMcpWarnings: string[] = [];
   /** Live per-response usage of this activation. Pi stats are a sum over the
    * current context, not a counter: compaction, retries and branching lower them
    * and resume restores history, so they never feed accounting. */
@@ -302,7 +296,6 @@ export class PiRpcConnection implements AgentConnection {
   private compactions = 0;
   private lastModelKey?: string;
   private steerCommand = "";
-  private mcpStartupError?: string;
   private pendingSteer?: {
     id: string;
     run: Run;
@@ -358,7 +351,7 @@ export class PiRpcConnection implements AgentConnection {
       await this.host.configurePermission(DEFAULT_PERMISSION_MODE);
       await this.host.configureMcp(request.mcpServers ?? []);
       this.steerCommand = "";
-      this.mcpStartupError = undefined;
+      this.pendingMcpWarnings = [];
       const result = z
         .object({ cancelled: z.boolean() })
         .parse(await this.rpc.request("new_session"));
@@ -400,7 +393,7 @@ export class PiRpcConnection implements AgentConnection {
       await this.host.configurePermission(DEFAULT_PERMISSION_MODE);
       await this.host.configureMcp(request.mcpServers ?? []);
       this.steerCommand = "";
-      this.mcpStartupError = undefined;
+      this.pendingMcpWarnings = [];
       const result = z.object({ cancelled: z.boolean() }).parse(
         await this.rpc.request("switch_session", {
           sessionPath: request.sessionId,
@@ -456,6 +449,9 @@ export class PiRpcConnection implements AgentConnection {
     } else if (this.pendingPlan) {
       await this.update({ sessionUpdate: "plan", entries: this.pendingPlan });
       this.pendingPlan = undefined;
+    }
+    for (const warning of this.pendingMcpWarnings.splice(0)) {
+      await this.notice(warning, "warning");
     }
     const { configOptions, capabilityMeta } = await this.readConfig();
     const availableCommands = await this.readCommands();
@@ -972,8 +968,6 @@ export class PiRpcConnection implements AgentConnection {
 
   private assertReady(): void {
     if (!this.steerCommand) {
-      if (this.mcpStartupError)
-        throw new PiMcpStartupError(this.mcpStartupError);
       throw new Error("Required Lody Pi extension did not initialize");
     }
   }
@@ -989,9 +983,15 @@ export class PiRpcConnection implements AgentConnection {
         .object({ type: z.string() })
         .passthrough()
         .parse(JSON.parse(event.message.slice("lody-rpc:".length)));
-      if (payload.type === "lody_mcp_start_failed") {
-        this.mcpStartupError = z.string().max(2048).parse(payload.message);
-        this.steerCommand = "";
+      if (payload.type === "lody_mcp_warnings") {
+        const warnings = z
+          .array(z.string().max(2048))
+          .max(64)
+          .parse(payload.warnings);
+        if (!this.sessionId) this.pendingMcpWarnings.push(...warnings);
+        else {
+          for (const warning of warnings) await this.notice(warning, "warning");
+        }
         return;
       }
       if (payload.type === "lody_turn_boundary") {
@@ -1165,7 +1165,6 @@ export class PiRpcConnection implements AgentConnection {
         .parse(JSON.parse(event.message.slice("lody-rpc:".length)));
     }
     if (event.type === "lody_steer_ready") {
-      this.mcpStartupError = undefined;
       // Lifecycle events precede any output from the replacement runtime.
       try {
         this.observeSession(
@@ -1184,6 +1183,7 @@ export class PiRpcConnection implements AgentConnection {
     }
     if (event.type === "lody_not_ready") {
       this.steerCommand = "";
+      this.pendingMcpWarnings = [];
       this.pendingSteer?.applied.reject(
         new Error("Pi extension runtime stopped"),
       );

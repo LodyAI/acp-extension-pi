@@ -21,7 +21,6 @@ import {
 } from "acp-extension-core";
 import { PiStderrDiagnostics } from "./diagnostics.js";
 import {
-  PiMcpStartupError,
   PiRpcConnection,
   initializeResponse,
   type InitialPiSession,
@@ -338,12 +337,6 @@ export function serve(stream: Stream, piArgs: string[] = []) {
         if (closing) throw new Error("ACP connection closed");
         return owned;
       } catch (error) {
-        if (error instanceof PiMcpStartupError) {
-          diagnostics.stop();
-          await stop(owned);
-          if (closing) throw new Error("ACP connection closed");
-          throw error;
-        }
         // Failure to initialize the native transport/required extension is fatal,
         // even if our cleanup stops Pi before its unexpected exit is observed.
         if (!closing) {
