@@ -42,6 +42,7 @@ import {
   type PermissionMode,
 } from "./permission.js";
 
+const PRIOR_RUN_TIMEOUT_MS = 5 * 60_000;
 const modelSchema = z.object({
   provider: z.string(),
   id: z.string(),
@@ -51,6 +52,7 @@ const stateSchema = z.object({
   sessionFile: z.string().optional(),
   model: modelSchema.nullish(),
   thinkingLevel: z.string(),
+  isStreaming: z.boolean(),
 });
 const contentSchema = z.array(
   z.discriminatedUnion("type", [
@@ -236,6 +238,7 @@ type Run = Progress &
     finished: ReturnType<typeof deferred<void>>;
     cancellation?: Promise<void>;
     settled: ReturnType<typeof deferred<void>>;
+    priorRun?: ReturnType<typeof deferred<void>>;
     accepted?: Promise<unknown>;
   };
 type Host = {
@@ -302,6 +305,7 @@ export class PiRpcConnection implements AgentConnection {
   private compactions = 0;
   private lastModelKey?: string;
   private steerCommand = "";
+  private readonly extensionCommands = new Set<string>();
   private mcpStartupError?: string;
   private pendingSteer?: {
     id: string;
@@ -324,6 +328,7 @@ export class PiRpcConnection implements AgentConnection {
         this.pendingUi.clear();
         this.active?.reject(error);
         this.active?.settled.reject(error);
+        this.active?.priorRun?.reject(error);
         for (const request of this.controls.values()) request.reject(error);
         this.controls.clear();
         this.pendingSteer?.applied.reject(error);
@@ -479,6 +484,7 @@ export class PiRpcConnection implements AgentConnection {
           z.object({
             name: z.string().min(1),
             description: z.string().optional(),
+            source: z.string().optional(),
           }),
         ),
       })
@@ -490,7 +496,10 @@ export class PiRpcConnection implements AgentConnection {
         { name: "compact", description: "Compact the session context" },
       ],
     ]);
+    this.extensionCommands.clear();
     for (const command of commands) {
+      if (command.source === "extension")
+        this.extensionCommands.add(command.name);
       if (command.name === this.steerCommand || available.has(command.name))
         continue;
       available.set(command.name, {
@@ -710,6 +719,13 @@ export class PiRpcConnection implements AgentConnection {
       throw new Error(
         "Internal Pi control commands cannot be submitted as user prompts",
       );
+    const isStats = !images.length && message.trim() === "/stats";
+    const isCompact =
+      !images.length && /^\/compact(?:\s|$)/.test(message.trim());
+    // Pi runs registered extensions immediately; paths, skills and templates are model input.
+    const command = /^\/([^ ]+)/.exec(message)?.[1];
+    const immediate =
+      isStats || isCompact || (command && this.extensionCommands.has(command));
     const run: Run = {
       ...deferred<acp.PromptResponse>(),
       activities: new Map(),
@@ -719,11 +735,41 @@ export class PiRpcConnection implements AgentConnection {
       completed: false,
       cancelled: false,
       settled: deferred<void>(),
+      // A Pi extension can start a run without an ACP prompt. Observe its
+      // settlement even if it races the get_state reply.
+      priorRun: immediate ? undefined : deferred<void>(),
     };
     this.active = run;
     try {
-      await this.readState();
+      const state = await this.readState();
+      if (state.isStreaming && run.priorRun && !run.cancelled) {
+        const deadline = deferred<never>();
+        const timeout = setTimeout(
+          () =>
+            deadline.reject(
+              new Error("Timed out waiting for Pi to finish its previous run"),
+            ),
+          PRIOR_RUN_TIMEOUT_MS,
+        );
+        try {
+          // A settlement can precede a busy snapshot from a newer native run.
+          // Only an idle snapshot admits this prompt, never the event alone.
+          while (!run.cancelled) {
+            await Promise.race([run.priorRun.promise, deadline.promise]);
+            if (run.cancelled) break;
+            run.priorRun = deferred<void>();
+            const next = await Promise.race([
+              this.readState(),
+              deadline.promise,
+            ]);
+            if (!next.isStreaming) break;
+          }
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
       await this.rpc.drain();
+      run.priorRun = undefined;
       this.assertReady();
       if (run.cancelled) {
         await run.cancellation;
@@ -731,15 +777,12 @@ export class PiRpcConnection implements AgentConnection {
         return await run.promise;
       }
       let responseText: string | undefined;
-      if (message.trim() === "/stats" && images.length === 0) {
+      if (isStats) {
         const stats = await this.reportUsage();
         if (!stats) run.error = "Pi session usage is unavailable";
         if (stats)
           responseText = `Pi session usage: ${stats.tokens.input} input, ${stats.tokens.output} output, ${stats.tokens.cacheRead} cache read, ${stats.tokens.cacheWrite} cache write tokens; $${stats.cost.toFixed(6)}.`;
-      } else if (
-        /^\/compact(?:\s|$)/.test(message.trim()) &&
-        images.length === 0
-      ) {
+      } else if (isCompact) {
         try {
           await this.rpc.request("compact", {
             customInstructions:
@@ -778,8 +821,7 @@ export class PiRpcConnection implements AgentConnection {
           );
       }
       await this.refreshConfigOptions();
-      if (message.trim() !== "/stats" || images.length)
-        await this.reportUsage();
+      if (!isStats) await this.reportUsage();
       if (!run.cancelled && !run.error) {
         if (responseText)
           await this.update({
@@ -834,6 +876,7 @@ export class PiRpcConnection implements AgentConnection {
     const run = this.active;
     if (!run) return;
     run.cancelled = true;
+    run.priorRun?.resolve();
     await this.cancelRun(run);
     await run.finished.promise;
   };
@@ -959,6 +1002,7 @@ export class PiRpcConnection implements AgentConnection {
         "Pi changed its native session; explicitly create or resume a session",
       );
       this.active?.reject(error);
+      this.active?.priorRun?.reject(error);
       this.pendingSteer?.applied.reject(error);
       throw error;
     }
@@ -998,7 +1042,7 @@ export class PiRpcConnection implements AgentConnection {
         const { turnId } = z
           .object({ turnId: z.string().min(1) })
           .parse(payload);
-        if (this.active) {
+        if (this.active && !this.active.priorRun) {
           await this.emitDeltas(this.blockDeltas.close());
           await this.update({
             sessionUpdate: "agent_message_chunk",
@@ -1224,6 +1268,10 @@ export class PiRpcConnection implements AgentConnection {
       return;
     }
     const run = this.active;
+    if (run?.priorRun) {
+      if (event.type === "agent_settled") run.priorRun.resolve();
+      return;
+    }
     if (event.type === "extension_error" && (!run || run.completed)) {
       process.stderr.write(`Pi extension diagnostic: ${String(event.error)}\n`);
       return;
@@ -1619,6 +1667,7 @@ export class PiRpcConnection implements AgentConnection {
       request.method !== "confirm" ||
       !request.title?.startsWith(PERMISSION_PREFIX) ||
       !run ||
+      run.priorRun ||
       run.completed ||
       run.cancelled ||
       !this.sessionId ||
@@ -1674,6 +1723,7 @@ export class PiRpcConnection implements AgentConnection {
       request.method !== "input" ||
       !request.title?.startsWith(QUESTION_PREFIX) ||
       !run ||
+      run.priorRun ||
       run.completed ||
       run.cancelled ||
       !this.sessionId ||
