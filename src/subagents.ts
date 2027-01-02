@@ -247,6 +247,15 @@ export function registerSubagents(
             }
             if (event.type === "extension_ui_request") {
               if (
+                event.method === "notify" &&
+                String(event.message).startsWith("lody-rpc:")
+              ) {
+                const change = JSON.parse(event.message.slice(9));
+                if (change.type === "lody_file_change")
+                  emit(ctx, { ...change, taskId: id });
+                continue;
+              }
+              if (
                 typeof event.method === "string" &&
                 FIRE_AND_FORGET_UI_METHODS.has(event.method)
               )

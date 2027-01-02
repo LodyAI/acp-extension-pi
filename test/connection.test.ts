@@ -1338,6 +1338,76 @@ describe("native Pi connection", () => {
     },
   );
 
+  it("sends a finished file change as a diff beside the tool's text", async () => {
+    const p = peer();
+    await start(p);
+    const done = p.client.prompt(prompt);
+    await p.promptReceived.promise;
+    const change = { path: "/work/a.ts", oldText: "old", newText: "new" };
+    const tool = { toolCallId: "write-1", toolName: "write" };
+    p.emit({
+      type: "tool_execution_start",
+      ...tool,
+      args: { path: "a.ts", content: "new" },
+    });
+    p.emit({
+      type: "extension_ui_request",
+      method: "notify",
+      message:
+        "lody-rpc:" +
+        JSON.stringify({
+          type: "lody_file_change",
+          toolCallId: "write-1",
+          ...change,
+        }),
+    });
+    p.emit({
+      type: "tool_execution_end",
+      ...tool,
+      isError: false,
+      result: { content: [{ type: "text", text: "wrote" }] },
+    });
+    p.finish();
+    await done;
+    expect(
+      p.updates.find(
+        ({ update }) => update.sessionUpdate === "tool_call_update",
+      )?.update,
+    ).toMatchObject({
+      status: "completed",
+      content: [
+        { type: "content", content: { type: "text", text: "wrote" } },
+        { type: "diff", ...change },
+      ],
+    });
+  });
+
+  it("does not claim an edit it cannot show, so the rest of the turn is kept", async () => {
+    const p = peer();
+    await start(p);
+    const done = p.client.prompt(prompt);
+    await p.promptReceived.promise;
+    const tool = { toolCallId: "write-1", toolName: "write" };
+    const args = { path: "photo.png", content: "new" };
+    p.emit({ type: "tool_execution_start", ...tool, args });
+    p.emit({
+      type: "tool_execution_end",
+      ...tool,
+      isError: false,
+      result: { content: [{ type: "text", text: "wrote" }] },
+    });
+    p.finish();
+    await done;
+    expect(
+      p.updates.flatMap(({ update }) =>
+        "kind" in update ? [[update.sessionUpdate, update.kind]] : [],
+      ),
+    ).toEqual([
+      ["tool_call", "edit"],
+      ["tool_call_update", "other"],
+    ]);
+  });
+
   it("keeps tool generation distinct from execution, accounts every response, and waits through retry to settled", async () => {
     const p = peer();
     await start(p);

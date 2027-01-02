@@ -180,6 +180,37 @@ describe("registerSubagents", () => {
     ).rejects.toThrow(/: m0, m1, .*, m19 and 5 more$/);
   });
 
+  it("forwards a child's file changes under its own task, and nothing else it says", async () => {
+    const change = {
+      type: "lody_file_change",
+      toolCallId: "write-1",
+      path: "/work/a.ts",
+      oldText: null,
+      newText: "new",
+    };
+    const notify = (event: unknown) =>
+      `console.log(JSON.stringify({ type: "extension_ui_request", id: "n", method: "notify", message: ${JSON.stringify("lody-rpc:" + JSON.stringify(event))} }));`;
+    const { events } = await runSubagent(
+      { task: "write", description: "Write" },
+      {
+        scriptBody: `
+import { writeFileSync } from "node:fs";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", () => {
+  ${notify(change)}
+  ${notify({ type: "lody_not_ready" })}
+  console.log(JSON.stringify({ type: "agent_settled" }));
+});
+rl.on("close", () => writeFileSync(process.env.RECORDER_OUT, "{}"));
+`,
+      },
+    );
+    const types = (events as { type: string }[]).map(({ type }) => type);
+    expect(types).not.toContain("lody_not_ready");
+    expect(events).toContainEqual({ ...change, taskId: expect.any(String) });
+  });
+
   it("bridges child permission requests to parent confirmation and cancels non-permission dialogs", async () => {
     const scriptBody = `
 import { writeFileSync } from "node:fs";
