@@ -141,8 +141,9 @@ status. The /todos terminal window is not provided.
 
 Subagent launches an isolated official Pi child in RPC mode and waits for exit. It uses the
 optional `model` argument (`provider/model-id`, which must be an available Pi
-model) or else the parent's model. It inherits the parent's thinking level
-(clamped by Pi to the child model), cwd, permission mode, and the same explicitly selected
+model) or else the parent's model. The optional `thinking` argument must be a level that
+model supports; without it the child inherits the parent's (clamped by Pi to the child
+model). It also inherits the parent's cwd, permission mode, and the same explicitly selected
 extension paths, and uses Pi's built-in tools. In `ask` mode, child side-effecting or unknown
 tool calls bridge through the parent to ACP `requestPermission` and fail closed on denial or
 cancellation. It does not inherit MCP clients

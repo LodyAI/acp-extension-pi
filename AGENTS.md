@@ -26,11 +26,12 @@ workspace packages or reimplement Pi's executor.
   receives Core task metadata and list/output/cancel methods. Parent tools await
   child exit; child agents run in RPC mode so Ask-mode tool approvals bridge
   through the parent to ACP `requestPermission`, have built-in Pi tools, and no
-  questionnaire or subagent extension. They inherit thinking, cwd, permission mode
+  questionnaire or subagent extension. They inherit cwd, permission mode
   and the same explicit extension list, not the parent's MCP clients. The model is
   the tool's optional available `provider/model-id`, else the parent's; reject
-  others before launch. Process-local task queries do not resume or replay a
-  terminated child.
+  others before launch. The thinking level is the tool's optional `thinking`, which
+  that model must support, else the parent's. Process-local task queries do not
+  resume or replay a terminated child.
 - Negotiated Core subagent events replace legacy live task cards, not execution
   ownership or billing. Stream child JSONL through the adapter; run IDs do not
   authorize legacy task-ID controls. Keep non-negotiated clients compatible.
